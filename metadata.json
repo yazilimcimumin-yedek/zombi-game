@@ -1,0 +1,6 @@
+{
+  "name": "Kızıl Karantina",
+  "description": "Aynı LAN ağı üzerinden çok oyunculu oynanabilen, 3D gerçekçi grafikli FPS zombi dalga hayatta kalma oyunu.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
