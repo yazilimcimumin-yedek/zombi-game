@@ -1,5 +1,24 @@
-import { ARENA_HALF_SIZE, MAX_TURRETS, PLAYER_RADIUS, SHOP_ITEMS, WEAPONS, ZOMBIE_SPECS } from './config';
-import { ObstacleBox, TeamUpgrades, WeaponId, ZombieKind, ZombieSnapshot } from './types';
+import {
+  ARENA_HALF_SIZE,
+  ERAS,
+  MAX_TURRETS,
+  PLAYER_RADIUS,
+  ROBOT_SPECS,
+  SHOP_ITEMS,
+  WEAPONS,
+  ZOMBIE_SPECS,
+} from './config';
+import {
+  EraLevel,
+  ObstacleBox,
+  PickupKind,
+  RobotKind,
+  RobotState,
+  TeamUpgrades,
+  WeaponId,
+  ZombieKind,
+  ZombieSnapshot,
+} from './types';
 
 export interface WavePlan {
   totalCount: number;
@@ -9,10 +28,12 @@ export interface WavePlan {
   hpMult: number;
   speedMult: number;
   damageMult: number;
+  hasBoss: boolean;
 }
 
 /**
  * Computes balanced multi-knob difficulty scaling for any wave number.
+ * Every 5th wave introduces a heavily armored Boss mutant.
  */
 export function buildWavePlan(wave: number, playerCount: number): WavePlan {
   const safeWave = Math.max(1, Math.floor(wave));
@@ -21,13 +42,14 @@ export function buildWavePlan(wave: number, playerCount: number): WavePlan {
 
   const totalCount = Math.round((8 + safeWave * 5 + Math.floor(safeWave * safeWave * 0.35)) * playerScale);
   const maxSimultaneous = Math.min(34, Math.round((10 + safeWave * 2) * (1 + (safePlayers - 1) * 0.2)));
-  const spawnInterval = Math.max(0.32, 1.35 - safeWave * 0.09);
+  const spawnInterval = Math.max(0.32, 1.32 - safeWave * 0.085);
 
   const weights: Record<ZombieKind, number> = {
-    walker: Math.max(25, 100 - safeWave * 8),
-    runner: safeWave >= 2 ? Math.min(42, (safeWave - 1) * 11) : 12,
+    walker: Math.max(22, 100 - safeWave * 8),
+    runner: safeWave >= 2 ? Math.min(42, (safeWave - 1) * 11) : 14,
     spitter: safeWave >= 3 ? Math.min(26, (safeWave - 2) * 8) : 0,
     brute: safeWave >= 4 ? Math.min(18, (safeWave - 3) * 5.5) : 0,
+    boss: 0,
   };
 
   return {
@@ -36,8 +58,9 @@ export function buildWavePlan(wave: number, playerCount: number): WavePlan {
     spawnInterval,
     weights,
     hpMult: 1 + (safeWave - 1) * 0.14,
-    speedMult: Math.min(1.45, 1 + (safeWave - 1) * 0.045),
+    speedMult: Math.min(1.45, 1 + (safeWave - 1) * 0.042),
     damageMult: 1 + (safeWave - 1) * 0.09,
+    hasBoss: safeWave >= 5 && safeWave % 5 === 0,
   };
 }
 
@@ -64,8 +87,9 @@ export function pickZombieKind(weights: Record<ZombieKind, number>, roll01: numb
 
 export function createZombieStats(kind: ZombieKind, plan: WavePlan) {
   const spec = ZOMBIE_SPECS[kind];
+  const bossScale = kind === 'boss' ? Math.max(1, plan.hpMult * 0.65) : plan.hpMult;
   return {
-    hp: Math.round(spec.baseHp * plan.hpMult),
+    hp: Math.round(spec.baseHp * bossScale),
     speed: Number((spec.baseSpeed * plan.speedMult).toFixed(2)),
     damage: Math.round(spec.damage * plan.damageMult),
     radius: spec.radius,
@@ -79,27 +103,53 @@ export function createZombieStats(kind: ZombieKind, plan: WavePlan) {
   };
 }
 
-export function getShopItemEffectivePrice(itemId: string, upgrades: TeamUpgrades): number {
+export function getNextEraCost(eraLevel: EraLevel): number {
+  if (eraLevel >= 4) return 0;
+  return ERAS[(eraLevel + 1) as EraLevel].upgradeCost;
+}
+
+export function getShopItemEffectivePrice(
+  itemId: string,
+  upgrades: TeamUpgrades,
+  eraLevel: EraLevel = 1
+): number {
   const spec = SHOP_ITEMS.find((i) => i.id === itemId);
   if (!spec) return Number.POSITIVE_INFINITY;
+  if (spec.isEraUpgrade) {
+    return getNextEraCost(eraLevel);
+  }
   const perLevel = spec.pricePerLevel ?? 0;
   if (itemId === 'upg_damage') return spec.price + upgrades.damageLevel * perLevel;
   if (itemId === 'upg_reload') return spec.price + upgrades.reloadLevel * perLevel;
   if (itemId === 'upg_maxhp') return spec.price + upgrades.maxHpLevel * perLevel;
+  if (itemId === 'upg_shock') return spec.price + upgrades.shockBarrierLevel * perLevel;
+  if (itemId === 'upg_robot') return spec.price + upgrades.robotPowerLevel * perLevel;
   return spec.price;
+}
+
+export function countRobotsByKind(robots: RobotState[], kind: RobotKind): number {
+  let n = 0;
+  for (let i = 0; i < robots.length; i++) {
+    if (robots[i].kind === kind) n++;
+  }
+  return n;
 }
 
 export interface PurchaseCheckInput {
   itemId: string;
   teamCash: number;
+  eraLevel: EraLevel;
   ownedWeapons: WeaponId[];
   upgrades: TeamUpgrades;
   turretCount: number;
+  robots: RobotState[];
   hp: number;
   maxHp: number;
   armor: number;
   maxArmor: number;
   grenades: number;
+  mines: number;
+  airstrikes: number;
 }
 
 export interface PurchaseCheckResult {
@@ -114,10 +164,31 @@ export function validatePurchase(input: PurchaseCheckInput): PurchaseCheckResult
     return { ok: false, cost: 0, reason: 'Ürün bulunamadı.' };
   }
 
-  const cost = getShopItemEffectivePrice(input.itemId, input.upgrades);
+  const cost = getShopItemEffectivePrice(input.itemId, input.upgrades, input.eraLevel);
+
+  if (spec.isEraUpgrade) {
+    if (input.eraLevel >= 4) {
+      return { ok: false, cost: 0, reason: 'Maksimum Çağ (IV) açık.' };
+    }
+    if (input.teamCash < cost) {
+      return { ok: false, cost, reason: `Çağ ${input.eraLevel + 1} için yetersiz bakiye.` };
+    }
+    return { ok: true, cost };
+  }
+
+  // Enforce Era unlock gate
+  if (input.eraLevel < spec.requiredEra) {
+    return { ok: false, cost, reason: `Çağ ${spec.requiredEra} Gerekli` };
+  }
 
   if (spec.weaponId && input.ownedWeapons.includes(spec.weaponId)) {
     return { ok: false, cost, reason: 'Bu silaha zaten sahipsin.' };
+  }
+  if (spec.robotKind) {
+    const rSpec = ROBOT_SPECS[spec.robotKind];
+    if (countRobotsByKind(input.robots, spec.robotKind) >= rSpec.maxCount) {
+      return { ok: false, cost, reason: `En fazla ${rSpec.maxCount} adet.` };
+    }
   }
   if (input.itemId === 'armor_vest' && input.armor >= input.maxArmor) {
     return { ok: false, cost, reason: 'Zırhın zaten dolu.' };
@@ -128,8 +199,14 @@ export function validatePurchase(input: PurchaseCheckInput): PurchaseCheckResult
   if (input.itemId === 'grenade_pack' && input.grenades >= 6) {
     return { ok: false, cost, reason: 'Bomba kapasitesi dolu (6).' };
   }
+  if (input.itemId === 'mine_pack' && input.mines >= 6) {
+    return { ok: false, cost, reason: 'Mayın kapasitesi dolu (6).' };
+  }
+  if (input.itemId === 'airstrike_call' && input.airstrikes >= 3) {
+    return { ok: false, cost, reason: 'Hava desteği dolu (3).' };
+  }
   if (input.itemId === 'deploy_turret' && input.turretCount >= MAX_TURRETS) {
-    return { ok: false, cost, reason: 'Maksimum taret sayısına ulaşıldı.' };
+    return { ok: false, cost, reason: 'Maksimum taret (4).' };
   }
   if (input.itemId === 'upg_damage' && input.upgrades.damageLevel >= (spec.maxLevel ?? 5)) {
     return { ok: false, cost, reason: 'Maksimum seviye.' };
@@ -140,11 +217,32 @@ export function validatePurchase(input: PurchaseCheckInput): PurchaseCheckResult
   if (input.itemId === 'upg_maxhp' && input.upgrades.maxHpLevel >= (spec.maxLevel ?? 4)) {
     return { ok: false, cost, reason: 'Maksimum seviye.' };
   }
+  if (input.itemId === 'upg_shock' && input.upgrades.shockBarrierLevel >= (spec.maxLevel ?? 3)) {
+    return { ok: false, cost, reason: 'Maksimum seviye.' };
+  }
+  if (input.itemId === 'upg_robot' && input.upgrades.robotPowerLevel >= (spec.maxLevel ?? 4)) {
+    return { ok: false, cost, reason: 'Maksimum seviye.' };
+  }
   if (input.teamCash < cost) {
     return { ok: false, cost, reason: 'Ortak kasada yeterli bakiye yok.' };
   }
 
   return { ok: true, cost };
+}
+
+/**
+ * Rolls whether a slain zombie drops a physical pickup (ammo box, cash bundle, or medkit).
+ */
+export function rollPickupDrop(kind: ZombieKind, roll01: number): { kind: PickupKind; value: number } | null {
+  if (kind === 'boss') {
+    return { kind: 'cash', value: 450 };
+  }
+  const threshold = kind === 'brute' ? 0.52 : 0.24;
+  if (roll01 >= threshold) return null;
+  const sub = roll01 / threshold;
+  if (sub < 0.5) return { kind: 'ammo', value: 1 };
+  if (sub < 0.82) return { kind: 'cash', value: kind === 'brute' ? 140 : 65 };
+  return { kind: 'medkit', value: 35 };
 }
 
 export function calculateShotDamage(
@@ -155,7 +253,6 @@ export function calculateShotDamage(
 ): number {
   const w = WEAPONS[weaponId];
   const upgradeMult = 1 + damageUpgradeLevel * 0.18;
-  // Gentle falloff beyond 55% of weapon range, minimum 55% damage at max range
   const falloffStart = w.range * 0.55;
   let falloff = 1;
   if (distance > falloffStart) {
@@ -193,7 +290,7 @@ export function applyIncomingDamage(
 }
 
 export function getWaveClearBonus(wave: number): number {
-  return 260 + Math.max(1, wave) * 95;
+  return 280 + Math.max(1, wave) * 105;
 }
 
 export function getKillCashReward(kind: ZombieKind, headshot: boolean, weaponId: WeaponId): number {
@@ -240,7 +337,6 @@ export function resolveCircleObstacles(
           nx += (dx / dist) * overlap;
           nz += (dz / dist) * overlap;
         } else {
-          // Inside box center — push out along shallowest axis
           const penLeft = Math.abs(nx - minX);
           const penRight = Math.abs(maxX - nx);
           const penTop = Math.abs(nz - minZ);
@@ -260,9 +356,6 @@ export function resolveCircleObstacles(
   return { x: nx, z: nz };
 }
 
-/**
- * Ray-AABB slab intersection distance. Returns distance >= 0 or null if no hit.
- */
 export function intersectRayAABB(
   ox: number,
   oy: number,
@@ -281,7 +374,6 @@ export function intersectRayAABB(
   let tmin = 0;
   let tmax = maxDist;
 
-  // X slab
   if (Math.abs(dx) < 1e-8) {
     if (ox < minX || ox > maxX) return null;
   } else {
@@ -294,7 +386,6 @@ export function intersectRayAABB(
     if (tmin > tmax) return null;
   }
 
-  // Y slab
   if (Math.abs(dy) < 1e-8) {
     if (oy < minY || oy > maxY) return null;
   } else {
@@ -307,7 +398,6 @@ export function intersectRayAABB(
     if (tmin > tmax) return null;
   }
 
-  // Z slab
   if (Math.abs(dz) < 1e-8) {
     if (oz < minZ || oz > maxZ) return null;
   } else {
@@ -359,10 +449,6 @@ export interface ZombieRayHit {
   hitZ: number;
 }
 
-/**
- * Tests a unit-length ray against obstacles and living zombies.
- * Returns hits sorted closest-first, capped at `penetration` zombies.
- */
 export function raycastZombies(
   ox: number,
   oy: number,
@@ -405,7 +491,6 @@ export function raycastZombies(
     if (z.state === 'dead' || z.hp <= 0) continue;
     const spec = ZOMBIE_SPECS[z.kind];
 
-    // Generous, crisp head sphere check first
     const headY = z.y + z.height - spec.headRadius * 0.85;
     const headHit = intersectRaySphere(
       ox,
@@ -432,7 +517,6 @@ export function raycastZombies(
       continue;
     }
 
-    // Body box check
     const bodyHalf = z.radius * 1.1;
     const bodyHit = intersectRayAABB(
       ox,
@@ -468,10 +552,6 @@ export function raycastZombies(
   };
 }
 
-/**
- * Counts how many zombies are currently in an active windup/attack state against players.
- * Keeps large hordes readable and fair via an attack token pool.
- */
 export function canAcquireAttackToken(zombies: ZombieSnapshot[], maxConcurrent: number = 4): boolean {
   let active = 0;
   for (let i = 0; i < zombies.length; i++) {

@@ -287,6 +287,117 @@ export function buildWeaponViewModel(
     hipOffset.set(0.16, -0.165, -0.39);
     adsOffset.set(0, -0.092, -0.18);
     flashScale = 0.42;
+  } else if (weaponId === 'ak47') {
+    // Classic milled receiver + wood furniture + curved steel banana mag
+    addBox(group, 0.054, 0.068, 0.27, 0, 0.012, -0.04, mats.gunmetal);
+    const bolt = addBox(group, 0.025, 0.012, 0.036, 0.034, 0.024, -0.04, mats.chromeSteel);
+    slideOrBolt = bolt;
+    // Wooden handguard & gas tube
+    addBox(group, 0.052, 0.056, 0.22, 0, 0.008, -0.28, mats.woodDark);
+    addCyl(group, 0.013, 0.013, 0.22, 0, 0.042, -0.29, mats.gunmetal, 10);
+    // Long barrel + AK front sight block + slant muzzle brake
+    addCyl(group, 0.012, 0.013, 0.34, 0, 0.016, -0.5, mats.gunmetalLight, 10);
+    addBox(group, 0.02, 0.046, 0.024, 0, 0.036, -0.59, mats.gunmetal);
+    addCyl(group, 0.016, 0.014, 0.045, 0, 0.016, -0.68, mats.chromeSteel, 8);
+    // Iconic curved steel magazine
+    addBox(group, 0.032, 0.135, 0.056, 0, -0.072, -0.12, mats.gunmetal, -0.18, 0, 0);
+    addBox(group, 0.031, 0.12, 0.056, 0, -0.17, -0.17, mats.gunmetalLight, -0.45, 0, 0);
+    // Wooden stock & bakelite grip
+    addBox(group, 0.038, 0.118, 0.05, 0, -0.072, 0.055, mats.woodDark, 0.28, 0, 0);
+    addBox(group, 0.044, 0.088, 0.23, 0, -0.006, 0.19, mats.woodDark, -0.06, 0, 0);
+
+    addGlovedArms(group, mats, [-0.02, -0.035, -0.27], [0.015, -0.065, 0.065]);
+    muzzlePoint.set(0, 0.016, -0.71);
+    hipOffset.set(0.16, -0.165, -0.38);
+    adsOffset.set(0, -0.068, -0.24);
+    flashScale = 0.34;
+  } else if (weaponId === 'vector') {
+    // Distinct angular Super-V recoil housing + suppressor + compact red dot
+    addBox(group, 0.052, 0.062, 0.32, 0, 0.018, -0.06, mats.polymerDark);
+    addBox(group, 0.048, 0.118, 0.11, 0, -0.048, -0.15, mats.gunmetalLight); // angled mag housing
+    addBox(group, 0.026, 0.13, 0.038, 0, -0.13, -0.17, mats.gunmetal, -0.26, 0, 0); // extended stick mag
+    addCyl(group, 0.022, 0.022, 0.2, 0, 0.016, -0.34, mats.polymerDark, 12); // fat square-profile suppressor
+    addBox(group, 0.036, 0.034, 0.055, 0, 0.068, -0.04, mats.gunmetal);
+    addBox(group, 0.028, 0.022, 0.004, 0, 0.068, -0.018, mats.opticGlass);
+    addBox(group, 0.004, 0.004, 0.004, 0, 0.068, -0.04, mats.redDotGlow);
+    addBox(group, 0.036, 0.11, 0.046, 0, -0.068, 0.048, mats.polymerDark, 0.24, 0, 0);
+    addBox(group, 0.04, 0.072, 0.19, 0, 0.01, 0.17, mats.polymerDark);
+    const ch = addBox(group, 0.018, 0.016, 0.042, -0.03, 0.02, -0.12, mats.chromeSteel);
+    slideOrBolt = ch;
+
+    addGlovedArms(group, mats, [-0.02, -0.065, -0.18], [0.014, -0.06, 0.06]);
+    muzzlePoint.set(0, 0.016, -0.45);
+    hipOffset.set(0.15, -0.155, -0.36);
+    adsOffset.set(0, -0.068, -0.22);
+    flashScale = 0.2;
+  } else if (weaponId === 'mgl') {
+    // 6-chamber revolving drum grenade launcher
+    addBox(group, 0.062, 0.072, 0.18, 0, 0.02, 0.02, mats.gunmetal);
+    const drum = new THREE.Mesh(new THREE.CylinderGeometry(0.088, 0.088, 0.18, 12), mats.polymerOlive);
+    drum.rotation.x = Math.PI / 2;
+    drum.position.set(0, -0.02, -0.13);
+    group.add(drum);
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2;
+      addCyl(group, 0.022, 0.022, 0.19, Math.cos(a) * 0.052, -0.02 + Math.sin(a) * 0.052, -0.13, mats.brass, 8);
+    }
+    slideOrBolt = drum;
+    addCyl(group, 0.038, 0.04, 0.34, 0, 0.02, -0.38, mats.gunmetalLight, 12);
+    addBox(group, 0.034, 0.095, 0.042, 0, -0.065, -0.32, mats.polymerDark); // vertical foregrip
+    addBox(group, 0.034, 0.036, 0.048, 0, 0.074, -0.04, mats.polymerDark);
+    addBox(group, 0.005, 0.005, 0.005, 0, 0.074, -0.04, mats.redDotGlow);
+    addBox(group, 0.04, 0.11, 0.05, 0, -0.072, 0.07, mats.polymerDark, 0.25, 0, 0);
+    addBox(group, 0.048, 0.082, 0.2, 0, 0.008, 0.2, mats.polymerOlive);
+
+    addGlovedArms(group, mats, [-0.015, -0.078, -0.32], [0.018, -0.065, 0.078]);
+    muzzlePoint.set(0, 0.02, -0.57);
+    hipOffset.set(0.18, -0.18, -0.4);
+    adsOffset.set(0, -0.074, -0.25);
+    flashScale = 0.38;
+  } else if (weaponId === 'plasma') {
+    // Sleek Sci-Fi white/obsidian chassis with glowing neon-cyan plasma coils
+    const whiteShell = new THREE.MeshStandardMaterial({ color: 0xdbe4ee, roughness: 0.26, metalness: 0.32 });
+    const cyanGlow = new THREE.MeshBasicMaterial({ color: 0x06b6d4 });
+    addBox(group, 0.068, 0.078, 0.44, 0, 0.014, -0.14, whiteShell);
+    addBox(group, 0.072, 0.03, 0.34, 0, -0.018, -0.12, mats.polymerDark);
+    // Glowing plasma accelerator rings
+    for (let i = 0; i < 4; i++) {
+      addCyl(group, 0.028, 0.028, 0.022, 0, 0.018, -0.28 - i * 0.065, cyanGlow, 12);
+    }
+    addBox(group, 0.038, 0.028, 0.28, 0, 0.064, -0.1, mats.polymerDark);
+    addBox(group, 0.024, 0.02, 0.006, 0, 0.076, -0.04, cyanGlow); // holo bar
+    addBox(group, 0.036, 0.095, 0.068, 0, -0.068, -0.06, cyanGlow); // energy cell
+    addBox(group, 0.04, 0.115, 0.052, 0, -0.068, 0.08, mats.polymerDark, 0.24, 0, 0);
+    addBox(group, 0.052, 0.085, 0.2, 0, 0.01, 0.19, whiteShell);
+
+    addGlovedArms(group, mats, [-0.02, -0.042, -0.26], [0.016, -0.062, 0.082]);
+    muzzlePoint.set(0, 0.018, -0.58);
+    hipOffset.set(0.16, -0.16, -0.38);
+    adsOffset.set(0, -0.076, -0.22);
+    flashScale = 0.28;
+  } else if (weaponId === 'railgun') {
+    // Twin split electromagnetic rails with pulsing cyan capacitor core
+    const hullMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.3, metalness: 0.78 });
+    const cyanGlow = new THREE.MeshBasicMaterial({ color: 0x22d3ee });
+    addBox(group, 0.072, 0.086, 0.34, 0, 0.012, -0.06, hullMat);
+    // Split twin rails extending forward
+    addBox(group, 0.022, 0.034, 0.56, -0.028, 0.018, -0.44, mats.chromeSteel);
+    addBox(group, 0.022, 0.034, 0.56, 0.028, 0.018, -0.44, mats.chromeSteel);
+    // Glowing inner plasma spine
+    addBox(group, 0.016, 0.018, 0.54, 0, 0.018, -0.43, cyanGlow);
+    // Digital rail optic
+    addBox(group, 0.042, 0.038, 0.14, 0, 0.078, -0.06, mats.polymerDark);
+    addBox(group, 0.028, 0.024, 0.006, 0, 0.078, -0.01, cyanGlow);
+    addBox(group, 0.048, 0.095, 0.095, 0, -0.072, -0.08, mats.polymerDark);
+    addBox(group, 0.04, 0.014, 0.06, 0, -0.072, -0.13, cyanGlow);
+    addBox(group, 0.042, 0.115, 0.054, 0, -0.072, 0.09, mats.polymerDark, 0.22, 0, 0);
+    addBox(group, 0.056, 0.092, 0.2, 0, 0.01, 0.2, hullMat);
+
+    addGlovedArms(group, mats, [-0.028, -0.044, -0.3], [0.018, -0.065, 0.095]);
+    muzzlePoint.set(0, 0.018, -0.74);
+    hipOffset.set(0.17, -0.17, -0.4);
+    adsOffset.set(0, -0.078, -0.2);
+    flashScale = 0.36;
   } else {
     // MG4 heavy support LMG
     addBox(group, 0.078, 0.086, 0.36, 0, 0.01, -0.08, mats.gunmetal);
@@ -347,6 +458,16 @@ export function buildThirdPersonWeapon(weaponId: WeaponId, mats: MaterialLibrary
   } else if (weaponId === 'benelli') {
     addBox(g, 0.065, 0.09, 0.45, 0, 0, -0.18, mats.polymerDark);
     addCyl(g, 0.02, 0.02, 0.55, 0, 0.02, -0.52, mats.gunmetalLight, 8);
+  } else if (weaponId === 'ak47') {
+    addBox(g, 0.062, 0.092, 0.48, 0, 0, -0.18, mats.woodDark);
+    addCyl(g, 0.016, 0.016, 0.44, 0, 0.02, -0.52, mats.gunmetalLight, 8);
+    addBox(g, 0.036, 0.16, 0.06, 0, -0.1, -0.16, mats.gunmetal, -0.25, 0, 0);
+  } else if (weaponId === 'mgl') {
+    addCyl(g, 0.09, 0.09, 0.22, 0, -0.01, -0.15, mats.polymerOlive, 10);
+    addCyl(g, 0.042, 0.042, 0.42, 0, 0.02, -0.42, mats.gunmetalLight, 8);
+  } else if (weaponId === 'plasma' || weaponId === 'railgun') {
+    addBox(g, 0.075, 0.095, 0.56, 0, 0, -0.2, mats.chromeSteel);
+    addBox(g, 0.03, 0.03, 0.45, 0, 0.02, -0.38, new THREE.MeshBasicMaterial({ color: 0x06b6d4 }));
   } else if (weaponId === 'mg4') {
     addBox(g, 0.09, 0.11, 0.55, 0, 0, -0.22, mats.gunmetal);
     addBox(g, 0.11, 0.12, 0.13, -0.04, -0.09, -0.16, mats.polymerOlive);

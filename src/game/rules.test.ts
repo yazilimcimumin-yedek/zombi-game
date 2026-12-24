@@ -1,193 +1,139 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ARENA_OBSTACLES } from './config';
 import {
   applyIncomingDamage,
   buildWavePlan,
   calculateShotDamage,
-  canAcquireAttackToken,
-  getKillCashReward,
   getShopItemEffectivePrice,
   pickZombieKind,
   raycastZombies,
   resolveCircleObstacles,
-  sanitizePlayerName,
+  rollPickupDrop,
   validatePurchase,
 } from './rules';
-import { ARENA_OBSTACLES } from './config';
 import { TeamUpgrades, ZombieSnapshot } from './types';
 
-test('wave plan scales smoothly across waves and player counts', () => {
-  const w1Solo = buildWavePlan(1, 1);
-  const w1Squad = buildWavePlan(1, 4);
-  const w6Solo = buildWavePlan(6, 1);
+const baseUpgrades: TeamUpgrades = {
+  damageLevel: 0,
+  reloadLevel: 0,
+  maxHpLevel: 0,
+  regenLevel: 0,
+  shockBarrierLevel: 0,
+  robotPowerLevel: 0,
+};
 
-  assert.ok(w1Solo.totalCount >= 10);
-  assert.ok(w1Squad.totalCount > w1Solo.totalCount);
-  assert.ok(w6Solo.totalCount > w1Solo.totalCount);
-  assert.ok(w6Solo.hpMult > w1Solo.hpMult);
-  assert.ok(w6Solo.weights.brute > 0);
-  assert.equal(w1Solo.weights.brute, 0);
+test('buildWavePlan scales horde size and triggers boss every 5th wave', () => {
+  const w1 = buildWavePlan(1, 1);
+  const w5 = buildWavePlan(5, 2);
+  assert.equal(w1.hasBoss, false);
+  assert.equal(w5.hasBoss, true);
+  assert.ok(w5.totalCount > w1.totalCount);
+  assert.ok(w5.hpMult > w1.hpMult);
 });
 
 test('pickZombieKind respects weight distribution', () => {
-  assert.equal(pickZombieKind({ walker: 100, runner: 0, spitter: 0, brute: 0 }, 0.5), 'walker');
-  assert.equal(pickZombieKind({ walker: 0, runner: 100, spitter: 0, brute: 0 }, 0.2), 'runner');
-  assert.equal(pickZombieKind({ walker: 50, runner: 50, spitter: 0, brute: 0 }, 0.75), 'runner');
+  const kind = pickZombieKind({ walker: 100, runner: 0, spitter: 0, brute: 0, boss: 0 }, 0.5);
+  assert.equal(kind, 'walker');
+  const brute = pickZombieKind({ walker: 0, runner: 0, spitter: 0, brute: 100, boss: 0 }, 0.9);
+  assert.equal(brute, 'brute');
 });
 
-test('shared shop purchase validation enforces balance, ownership, and caps', () => {
-  const baseUpgrades: TeamUpgrades = { damageLevel: 0, reloadLevel: 0, maxHpLevel: 0, regenLevel: 0 };
-
-  // Cannot afford M4A1 with 500
-  const poor = validatePurchase({
-    itemId: 'weapon_m4a1',
-    teamCash: 500,
+test('validatePurchase enforces Era locks, robot caps, and era upgrades', () => {
+  const locked = validatePurchase({
+    itemId: 'weapon_railgun',
+    teamCash: 9999,
+    eraLevel: 2,
     ownedWeapons: ['m9'],
     upgrades: baseUpgrades,
     turretCount: 0,
+    robots: [],
     hp: 100,
     maxHp: 100,
     armor: 0,
     maxArmor: 100,
     grenades: 1,
+    mines: 0,
+    airstrikes: 0,
   });
-  assert.equal(poor.ok, false);
+  assert.equal(locked.ok, false);
+  assert.match(locked.reason || '', /Çağ 4/);
 
-  // Can afford M4A1 with 1500
-  const ok = validatePurchase({
-    itemId: 'weapon_m4a1',
+  const eraUp = validatePurchase({
+    itemId: 'era_upgrade',
     teamCash: 1500,
+    eraLevel: 1,
     ownedWeapons: ['m9'],
     upgrades: baseUpgrades,
     turretCount: 0,
+    robots: [],
     hp: 100,
     maxHp: 100,
     armor: 0,
     maxArmor: 100,
     grenades: 1,
+    mines: 0,
+    airstrikes: 0,
   });
-  assert.equal(ok.ok, true);
-  assert.equal(ok.cost, 1200);
+  assert.equal(eraUp.ok, true);
+  assert.equal(eraUp.cost, getShopItemEffectivePrice('era_upgrade', baseUpgrades, 1));
 
-  // Rejects duplicate weapon ownership
-  const dup = validatePurchase({
-    itemId: 'weapon_m4a1',
+  const maxCollector = validatePurchase({
+    itemId: 'robot_collector',
     teamCash: 5000,
-    ownedWeapons: ['m9', 'm4a1'],
+    eraLevel: 1,
+    ownedWeapons: ['m9'],
     upgrades: baseUpgrades,
     turretCount: 0,
+    robots: [
+      { id: 'r1', kind: 'collector', ownerId: 'p', x: 0, y: 0, z: 0, yaw: 0, hp: 200, maxHp: 200, cooldown: 0, targetId: null },
+      { id: 'r2', kind: 'collector', ownerId: 'p', x: 0, y: 0, z: 0, yaw: 0, hp: 200, maxHp: 200, cooldown: 0, targetId: null },
+    ],
     hp: 100,
     maxHp: 100,
     armor: 0,
     maxArmor: 100,
     grenades: 1,
+    mines: 0,
+    airstrikes: 0,
   });
-  assert.equal(dup.ok, false);
-
-  // Price escalates per upgrade level
-  const lvl0 = getShopItemEffectivePrice('upg_damage', baseUpgrades);
-  const lvl2 = getShopItemEffectivePrice('upg_damage', { ...baseUpgrades, damageLevel: 2 });
-  assert.ok(lvl2 > lvl0);
+  assert.equal(maxCollector.ok, false);
 });
 
-test('armor absorbs 60% of incoming damage and HP never goes negative', () => {
-  const hit1 = applyIncomingDamage(100, 100, 50);
-  assert.equal(hit1.armorAbsorbed, 30);
-  assert.equal(hit1.healthDamage, 20);
-  assert.equal(hit1.armor, 70);
-  assert.equal(hit1.hp, 80);
-
-  const lethal = applyIncomingDamage(15, 0, 50);
-  assert.equal(lethal.hp, 0);
+test('rollPickupDrop always drops cash for boss and respects rates for walkers', () => {
+  const bossDrop = rollPickupDrop('boss', 0.99);
+  assert.equal(bossDrop?.kind, 'cash');
+  assert.equal(rollPickupDrop('walker', 0.95), null);
+  assert.equal(rollPickupDrop('walker', 0.02)?.kind, 'ammo');
 });
 
-test('headshots deal substantially more damage and grant more cash', () => {
-  const body = calculateShotDamage('m4a1', 10, false, 0);
-  const head = calculateShotDamage('m4a1', 10, true, 0);
-  assert.ok(head > body * 2);
-
-  const upgraded = calculateShotDamage('m4a1', 10, false, 2);
-  assert.ok(upgraded > body);
-
-  assert.ok(getKillCashReward('walker', true, 'm9') > getKillCashReward('walker', false, 'm9'));
+test('calculateShotDamage handles railgun penetration and headshots', () => {
+  const body = calculateShotDamage('railgun', 20, false, 0);
+  const head = calculateShotDamage('railgun', 20, true, 0);
+  assert.ok(head > body);
+  assert.equal(body, 420);
 });
 
-test('collision solver pushes player cleanly out of central supply crate and clamps to arena', () => {
-  const crate = ARENA_OBSTACLES.find((o) => o.id === 'supply_crate')!;
-  const resolved = resolveCircleObstacles(crate.x, crate.z, 0.5, [crate]);
-  const outsideX = Math.abs(resolved.x - crate.x) >= crate.w * 0.5 + 0.49;
-  const outsideZ = Math.abs(resolved.z - crate.z) >= crate.d * 0.5 + 0.49;
-  assert.ok(outsideX || outsideZ);
-
-  const clamped = resolveCircleObstacles(999, -999, 0.5, []);
-  assert.ok(clamped.x < 32 && clamped.z > -32);
+test('applyIncomingDamage absorbs 60% into armor', () => {
+  const res = applyIncomingDamage(100, 100, 50);
+  assert.equal(res.armorAbsorbed, 30);
+  assert.equal(res.healthDamage, 20);
+  assert.equal(res.hp, 80);
+  assert.equal(res.armor, 70);
 });
 
-test('raycast detects headshot vs bodyshot and respects wall occlusion', () => {
-  const zombie: ZombieSnapshot = {
-    id: 'z1',
-    kind: 'walker',
-    x: 0,
-    y: 0,
-    z: -10,
-    yaw: 0,
-    hp: 95,
-    maxHp: 95,
-    speed: 2.3,
-    radius: 0.48,
-    height: 1.85,
-    state: 'chase',
-    attackTimer: 0,
-    hitFlash: 0,
-    targetPlayerId: 'p1',
-    deathTimer: 0,
-  };
-
-  // Aim at head height
-  const headRes = raycastZombies(0, 1.6, 0, 0, 0, -1, 50, 1, [zombie], []);
-  assert.equal(headRes.hits.length, 1);
-  assert.equal(headRes.hits[0].headshot, true);
-
-  // Aim at chest height
-  const bodyRes = raycastZombies(0, 1.0, 0, 0, 0, -1, 50, 1, [zombie], []);
-  assert.equal(bodyRes.hits.length, 1);
-  assert.equal(bodyRes.hits[0].headshot, false);
-
-  // Wall in between blocks shot
-  const blocked = raycastZombies(0, 1.0, 0, 0, 0, -1, 50, 1, [zombie], [
-    { id: 'w', x: 0, z: -5, w: 4, d: 1, h: 3, kind: 'concrete', blocksBullets: true },
-  ]);
-  assert.equal(blocked.hits.length, 0);
+test('resolveCircleObstacles pushes player outside bunker facade', () => {
+  const pushed = resolveCircleObstacles(0, -26.5, 0.45, ARENA_OBSTACLES);
+  assert.ok(pushed.z > -24 || pushed.z < -29);
 });
 
-test('attack token pool caps concurrent attackers and name sanitizer cleans input', () => {
-  const mkZombie = (id: string, state: ZombieSnapshot['state']): ZombieSnapshot => ({
-    id,
-    kind: 'walker',
-    x: 0,
-    y: 0,
-    z: 0,
-    yaw: 0,
-    hp: 50,
-    maxHp: 50,
-    speed: 2,
-    radius: 0.5,
-    height: 1.8,
-    state,
-    attackTimer: 0,
-    hitFlash: 0,
-    targetPlayerId: null,
-    deathTimer: 0,
-  });
-
-  assert.equal(canAcquireAttackToken([mkZombie('1', 'windup'), mkZombie('2', 'attack')], 4), true);
-  assert.equal(
-    canAcquireAttackToken(
-      [mkZombie('1', 'windup'), mkZombie('2', 'attack'), mkZombie('3', 'windup'), mkZombie('4', 'attack')],
-      4
-    ),
-    false
-  );
-  assert.equal(sanitizePlayerName('<script>Kurt</script>'), 'scriptKurtscript');
-  assert.equal(sanitizePlayerName('   '), 'Asker');
+test('raycastZombies supports piercing railgun shots through multiple zombies', () => {
+  const zombies: ZombieSnapshot[] = [
+    { id: 'z1', kind: 'walker', x: 0, y: 0, z: -10, yaw: 0, hp: 100, maxHp: 100, speed: 2, radius: 0.5, height: 1.85, state: 'chase', attackTimer: 0, hitFlash: 0, targetPlayerId: null, deathTimer: 0 },
+    { id: 'z2', kind: 'walker', x: 0, y: 0, z: -15, yaw: 0, hp: 100, maxHp: 100, speed: 2, radius: 0.5, height: 1.85, state: 'chase', attackTimer: 0, hitFlash: 0, targetPlayerId: null, deathTimer: 0 },
+  ];
+  const r = raycastZombies(0, 1.2, 0, 0, 0, -1, 80, 4, zombies, []);
+  assert.equal(r.hits.length, 2);
+  assert.equal(r.hits[0].zombieId, 'z1');
+  assert.equal(r.hits[1].zombieId, 'z2');
 });

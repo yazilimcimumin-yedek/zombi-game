@@ -6,11 +6,15 @@ import os from 'os';
 import path from 'path';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  AMMO_STATION_INTERACT_RADIUS,
+  AMMO_STATIONS,
   ARENA_OBSTACLES,
   BARREL_SPAWN_POINTS,
+  ERAS,
   MAX_PLAYERS_PER_ROOM,
   PLAYER_COLORS,
   PLAYER_HEIGHT,
+  ROBOT_SPECS,
   SHOP_ITEMS,
   SPAWN_SLOTS,
   WEAPONS,
@@ -28,18 +32,27 @@ import {
   pickZombieKind,
   raycastZombies,
   resolveCircleObstacles,
+  rollPickupDrop,
   sanitizePlayerName,
   validatePurchase,
 } from './src/game/rules';
 import {
+  AirstrikeState,
   BarrelState,
+  BeamEvent,
+  EraLevel,
   ExplosionEvent,
   HitResultEvent,
   KillFeedEntry,
   LanInfo,
+  MineState,
+  PickupEvent,
+  PickupKind,
+  PickupState,
   PlayerSnapshot,
   ProjectileSnapshot,
   PurchaseLogEntry,
+  RobotState,
   RoomStateSnapshot,
   RoomSummary,
   TeamUpgrades,
@@ -50,8 +63,8 @@ import {
 
 const PORT = Number(process.env.PORT || 3000);
 const MAX_ROOMS = 32;
-const ROOM_TICK_MS = 50; // 20 Hz server simulation & broadcast
-const INITIAL_TEAM_CASH = 850;
+const ROOM_TICK_MS = 50; // 20 Hz authoritative simulation
+const INITIAL_TEAM_CASH = 950;
 const INTERMISSION_SECONDS = 12;
 
 interface InternalClient {
@@ -67,9 +80,12 @@ interface InternalRoom {
   solo: boolean;
   phase: 'lobby' | 'playing' | 'intermission' | 'gameover';
   wave: number;
+  eraLevel: EraLevel;
+  bossSpawnedForWave: boolean;
   zombiesRemainingToSpawn: number;
   spawnTimer: number;
   intermissionTimer: number;
+  shockTimer: number;
   teamCash: number;
   totalCashEarned: number;
   bestWave: number;
@@ -78,17 +94,22 @@ interface InternalRoom {
   players: Map<string, PlayerSnapshot>;
   zombies: ZombieSnapshot[];
   turrets: TurretState[];
+  robots: RobotState[];
+  pickups: PickupState[];
+  mines: MineState[];
+  airstrikes: AirstrikeState[];
   barrels: BarrelState[];
   projectiles: ProjectileSnapshot[];
   purchaseLog: PurchaseLogEntry[];
   killFeed: KillFeedEntry[];
   pendingHits: HitResultEvent[];
   pendingExplosions: ExplosionEvent[];
+  pendingBeams: BeamEvent[];
+  pendingPickups: PickupEvent[];
   lastUpdateAt: number;
   lastActivityAt: number;
   nextId: number;
   wavePlan: ReturnType<typeof buildWavePlan>;
-  ammoSyncRequests: Map<string, 'full' | WeaponId>;
 }
 
 const clients = new Map<string, InternalClient>();
@@ -131,6 +152,17 @@ function createInitialBarrels(): BarrelState[] {
   }));
 }
 
+function createInitialUpgrades(): TeamUpgrades {
+  return {
+    damageLevel: 0,
+    reloadLevel: 0,
+    maxHpLevel: 0,
+    regenLevel: 0,
+    shockBarrierLevel: 0,
+    robotPowerLevel: 0,
+  };
+}
+
 function createRoom(solo: boolean): InternalRoom {
   const code = generateRoomCode();
   const now = Date.now();
@@ -140,33 +172,36 @@ function createRoom(solo: boolean): InternalRoom {
     solo,
     phase: 'lobby',
     wave: 1,
+    eraLevel: 1,
+    bossSpawnedForWave: false,
     zombiesRemainingToSpawn: wavePlan.totalCount,
     spawnTimer: 1.5,
     intermissionTimer: 0,
+    shockTimer: 0,
     teamCash: INITIAL_TEAM_CASH,
     totalCashEarned: INITIAL_TEAM_CASH,
     bestWave: 1,
     elapsedSeconds: 0,
-    upgrades: {
-      damageLevel: 0,
-      reloadLevel: 0,
-      maxHpLevel: 0,
-      regenLevel: 0,
-    },
+    upgrades: createInitialUpgrades(),
     players: new Map(),
     zombies: [],
     turrets: [],
+    robots: [],
+    pickups: [],
+    mines: [],
+    airstrikes: [],
     barrels: createInitialBarrels(),
     projectiles: [],
     purchaseLog: [],
     killFeed: [],
     pendingHits: [],
     pendingExplosions: [],
+    pendingBeams: [],
+    pendingPickups: [],
     lastUpdateAt: now,
     lastActivityAt: now,
     nextId: 1,
     wavePlan,
-    ammoSyncRequests: new Map(),
   };
   rooms.set(code, room);
   return room;
@@ -189,13 +224,16 @@ function broadcastToRoom(room: InternalRoom, payload: unknown): void {
 }
 
 function buildSnapshot(room: InternalRoom): RoomStateSnapshot {
-  const aliveZombies = room.zombies.filter((z) => z.state !== 'dead' && z.hp > 0).length;
+  const aliveZombies = room.zombies.filter((z) => z.state !== 'dead' && z.hp > 0);
+  const bossActive = aliveZombies.some((z) => z.kind === 'boss');
   return {
     code: room.code,
     phase: room.phase,
     wave: room.wave,
+    eraLevel: room.eraLevel,
+    bossActive,
     zombiesRemainingToSpawn: room.zombiesRemainingToSpawn,
-    zombiesAlive: aliveZombies,
+    zombiesAlive: aliveZombies.length,
     intermissionTimer: Number(room.intermissionTimer.toFixed(1)),
     teamCash: room.teamCash,
     totalCashEarned: room.totalCashEarned,
@@ -203,6 +241,10 @@ function buildSnapshot(room: InternalRoom): RoomStateSnapshot {
     players: Array.from(room.players.values()),
     zombies: room.zombies,
     turrets: room.turrets,
+    robots: room.robots,
+    pickups: room.pickups,
+    mines: room.mines,
+    airstrikes: room.airstrikes,
     barrels: room.barrels,
     projectiles: room.projectiles,
     purchaseLog: room.purchaseLog.slice(-6),
@@ -224,6 +266,7 @@ function listOpenRooms(): RoomSummary[] {
       playerCount: room.players.size,
       maxPlayers: MAX_PLAYERS_PER_ROOM,
       wave: room.wave,
+      eraLevel: room.eraLevel,
       phase: room.phase,
     });
   }
@@ -259,6 +302,8 @@ function addPlayerToRoom(room: InternalRoom, client: InternalClient, name: strin
     shotsFired: 0,
     shotsHit: 0,
     grenades: 1,
+    mines: 0,
+    airstrikes: 0,
     ready: true,
     isHost: room.players.size === 0,
     lastShotAt: 0,
@@ -289,17 +334,64 @@ function removePlayerFromRoom(client: InternalClient): void {
   broadcastToRoom(room, { type: 'room:state', state: buildSnapshot(room) });
 }
 
+function maybeDropPickup(room: InternalRoom, zombie: ZombieSnapshot): void {
+  if (room.pickups.length >= 24) return;
+  const drop = rollPickupDrop(zombie.kind, Math.random());
+  if (!drop) return;
+  room.pickups.push({
+    id: `pk_${room.nextId++}`,
+    kind: drop.kind,
+    x: zombie.x + (Math.random() - 0.5) * 0.6,
+    z: zombie.z + (Math.random() - 0.5) * 0.6,
+    value: drop.value,
+    ttl: 28,
+  });
+}
+
+function applyPickupEffect(room: InternalRoom, kind: PickupKind, value: number, playerId: string | null, x: number, z: number, byRobot: boolean): void {
+  if (kind === 'cash') {
+    room.teamCash += value;
+    room.totalCashEarned += value;
+  } else if (kind === 'ammo') {
+    if (byRobot) {
+      broadcastToRoom(room, { type: 'ammo:refill', scope: 'bonus' });
+    } else if (playerId) {
+      const client = clients.get(playerId);
+      if (client) sendJson(client.ws, { type: 'ammo:refill', scope: 'bonus' });
+    }
+  } else if (kind === 'medkit') {
+    if (byRobot) {
+      for (const p of room.players.values()) {
+        if (!p.downed) p.hp = Math.min(p.maxHp, p.hp + Math.round(value * 0.7));
+      }
+    } else if (playerId) {
+      const p = room.players.get(playerId);
+      if (p && !p.downed) {
+        p.hp = Math.min(p.maxHp, p.hp + value);
+      }
+    }
+  }
+  room.pendingPickups.push({
+    playerId: playerId || 'team',
+    kind,
+    value,
+    x,
+    z,
+    byRobot,
+  });
+}
+
 function startWave(room: InternalRoom, waveNum: number): void {
   room.wave = waveNum;
   room.bestWave = Math.max(room.bestWave, waveNum);
   room.wavePlan = buildWavePlan(waveNum, room.players.size);
   room.zombiesRemainingToSpawn = room.wavePlan.totalCount;
+  room.bossSpawnedForWave = false;
   room.spawnTimer = waveNum === 1 ? 1.2 : 0.7;
   room.phase = 'playing';
   room.intermissionTimer = 0;
   room.barrels = createInitialBarrels();
 
-  // Revive any downed players at wave start
   for (const p of room.players.values()) {
     if (p.downed || !p.alive) {
       p.downed = false;
@@ -315,16 +407,23 @@ function startWave(room: InternalRoom, waveNum: number): void {
 function restartMatch(room: InternalRoom): void {
   room.teamCash = INITIAL_TEAM_CASH;
   room.totalCashEarned = INITIAL_TEAM_CASH;
+  room.eraLevel = 1;
   room.elapsedSeconds = 0;
-  room.upgrades = { damageLevel: 0, reloadLevel: 0, maxHpLevel: 0, regenLevel: 0 };
+  room.upgrades = createInitialUpgrades();
   room.zombies = [];
   room.turrets = [];
+  room.robots = [];
+  room.pickups = [];
+  room.mines = [];
+  room.airstrikes = [];
   room.barrels = createInitialBarrels();
   room.projectiles = [];
   room.purchaseLog = [];
   room.killFeed = [];
   room.pendingHits = [];
   room.pendingExplosions = [];
+  room.pendingBeams = [];
+  room.pendingPickups = [];
 
   let i = 0;
   for (const p of room.players.values()) {
@@ -348,11 +447,41 @@ function restartMatch(room: InternalRoom): void {
     p.shotsFired = 0;
     p.shotsHit = 0;
     p.grenades = 1;
+    p.mines = 0;
+    p.airstrikes = 0;
     i++;
   }
 
   startWave(room, 1);
   broadcastToRoom(room, { type: 'ammo:refill', scope: 'reset' });
+}
+
+function killZombie(
+  room: InternalRoom,
+  zmb: ZombieSnapshot,
+  killerName: string,
+  weaponName: string,
+  cashAwarded: number,
+  headshot: boolean,
+  shooter?: PlayerSnapshot
+): void {
+  zmb.state = 'dead';
+  zmb.deathTimer = zmb.kind === 'boss' ? 1.1 : 0.55;
+  room.teamCash += cashAwarded;
+  room.totalCashEarned += cashAwarded;
+  if (shooter) {
+    shooter.kills++;
+    if (headshot) shooter.headshots++;
+  }
+  room.killFeed.push({
+    id: `kf_${room.nextId++}`,
+    killer: killerName,
+    victim: ZOMBIE_SPECS[zmb.kind].label,
+    weapon: weaponName,
+    headshot,
+    at: Date.now(),
+  });
+  maybeDropPickup(room, zmb);
 }
 
 function triggerExplosion(
@@ -363,7 +492,7 @@ function triggerExplosion(
   radius: number,
   damage: number,
   ownerId: string,
-  kind: 'grenade' | 'barrel' | 'acid'
+  kind: ExplosionEvent['kind']
 ): void {
   room.pendingExplosions.push({ x, y, z, radius, kind });
 
@@ -392,32 +521,33 @@ function triggerExplosion(
     return;
   }
 
+  const label =
+    kind === 'barrel'
+      ? 'Varil Patlaması'
+      : kind === 'launcher'
+        ? 'MGL-6'
+        : kind === 'mine'
+          ? 'Yakınlık Mayını'
+          : kind === 'airstrike'
+            ? 'Hava Desteği'
+            : kind === 'plasma'
+              ? 'Plazma-X9'
+              : 'El Bombası';
+
   const shooter = room.players.get(ownerId);
   for (const zmb of room.zombies) {
     if (zmb.state === 'dead' || zmb.hp <= 0) continue;
     const dist = Math.hypot(zmb.x - x, zmb.z - z);
     if (dist <= radius) {
-      const falloff = Math.max(0.3, 1 - (dist / radius) * 0.72);
+      const falloff = Math.max(0.32, 1 - (dist / radius) * 0.68);
       const dmg = Math.round(damage * falloff);
       zmb.hp = Math.max(0, zmb.hp - dmg);
       zmb.hitFlash = 0.14;
       const killed = zmb.hp <= 0;
       let cashAwarded = 0;
       if (killed) {
-        zmb.state = 'dead';
-        zmb.deathTimer = 0.55;
         cashAwarded = ZOMBIE_SPECS[zmb.kind].cashReward;
-        room.teamCash += cashAwarded;
-        room.totalCashEarned += cashAwarded;
-        if (shooter) shooter.kills++;
-        room.killFeed.push({
-          id: `kf_${room.nextId++}`,
-          killer: shooter?.name ?? 'Takım',
-          victim: ZOMBIE_SPECS[zmb.kind].label,
-          weapon: kind === 'barrel' ? 'Varil Patlaması' : 'El Bombası',
-          headshot: false,
-          at: Date.now(),
-        });
+        killZombie(room, zmb, shooter?.name ?? 'Takım', label, cashAwarded, false, shooter);
       }
       room.pendingHits.push({
         shooterId: ownerId,
@@ -433,13 +563,14 @@ function triggerExplosion(
     }
   }
 
-  // Chain-detonate nearby explosive barrels
-  for (const barrel of room.barrels) {
-    if (barrel.exploded) continue;
-    if (Math.hypot(barrel.x - x, barrel.z - z) <= radius * 0.85) {
-      barrel.hp = 0;
-      barrel.exploded = true;
-      triggerExplosion(room, barrel.x, 0.8, barrel.z, 6.2, 260, ownerId, 'barrel');
+  if (kind !== 'plasma') {
+    for (const barrel of room.barrels) {
+      if (barrel.exploded) continue;
+      if (Math.hypot(barrel.x - x, barrel.z - z) <= radius * 0.85) {
+        barrel.hp = 0;
+        barrel.exploded = true;
+        triggerExplosion(room, barrel.x, 0.8, barrel.z, 6.2, 260, ownerId, 'barrel');
+      }
     }
   }
 }
@@ -456,14 +587,12 @@ function handleShoot(
   const wSpec = WEAPONS[wId];
   if (!wSpec || !player.ownedWeapons.includes(wId)) return;
 
-  // Normalize ray direction safely
   const len = Math.hypot(payload.dx, payload.dy, payload.dz);
   if (!Number.isFinite(len) || len < 0.001) return;
   const dx = payload.dx / len;
   const dy = payload.dy / len;
   const dz = payload.dz / len;
 
-  // Anchor ray near player's authoritative position (with mild lag tolerance)
   const ox = Math.max(player.x - 1.2, Math.min(player.x + 1.2, Number(payload.ox) || player.x));
   const oy = Math.max(0.4, Math.min(2.6, Number(payload.oy) || 1.58));
   const oz = Math.max(player.z - 1.2, Math.min(player.z + 1.2, Number(payload.oz) || player.z));
@@ -471,6 +600,39 @@ function handleShoot(
   player.weaponId = wId;
   player.shotsFired++;
   player.lastShotAt = Date.now();
+
+  // Projectile weapons: MGL-6 launcher & Plasma-X9
+  if (wSpec.projectileType === 'launcher') {
+    room.projectiles.push({
+      id: `mgl_${room.nextId++}`,
+      x: ox + dx * 0.7,
+      y: oy - 0.1,
+      z: oz + dz * 0.7,
+      vx: dx * 28,
+      vy: dy * 28 + 3.2,
+      vz: dz * 28,
+      kind: 'launcher',
+      ownerId: player.id,
+      ttl: 2.2,
+    });
+    return;
+  }
+
+  if (wSpec.projectileType === 'plasma') {
+    room.projectiles.push({
+      id: `pls_${room.nextId++}`,
+      x: ox + dx * 0.8,
+      y: oy - 0.05,
+      z: oz + dz * 0.8,
+      vx: dx * 42,
+      vy: dy * 42,
+      vz: dz * 42,
+      kind: 'plasma',
+      ownerId: player.id,
+      ttl: 1.8,
+    });
+    return;
+  }
 
   const { wallDist, hits } = raycastZombies(
     ox,
@@ -485,7 +647,22 @@ function handleShoot(
     ARENA_OBSTACLES
   );
 
-  // Check explosive barrels along the same ray
+  // Bright cyan piercing beam for Railgun
+  if (wSpec.projectileType === 'rail') {
+    const endDist = hits.length > 0 ? Math.max(wallDist, hits[hits.length - 1].dist) : wallDist;
+    room.pendingBeams.push({
+      x1: ox + dx * 0.6,
+      y1: oy - 0.06,
+      z1: oz + dz * 0.6,
+      x2: ox + dx * endDist,
+      y2: oy + dy * endDist,
+      z2: oz + dz * endDist,
+      color: 0x06e6ff,
+      kind: 'rail',
+    });
+  }
+
+  // Explosive barrel check
   let hitBarrel: { barrel: BarrelState; dist: number } | null = null;
   for (const barrel of room.barrels) {
     if (barrel.exploded) continue;
@@ -525,7 +702,7 @@ function handleShoot(
       barrel.exploded = true;
       triggerExplosion(room, barrel.x, 0.8, barrel.z, 6.4, 280, player.id, 'barrel');
     }
-    return;
+    if (wSpec.projectileType !== 'rail') return;
   }
 
   if (hits.length > 0) {
@@ -539,7 +716,7 @@ function handleShoot(
     const dmg = calculateShotDamage(wId, hit.dist, hit.headshot, room.upgrades.damageLevel);
     zombie.hp = Math.max(0, zombie.hp - dmg);
     zombie.hitFlash = 0.12;
-    if (hit.headshot && zombie.state === 'chase' && zombie.kind !== 'brute') {
+    if (hit.headshot && zombie.state === 'chase' && zombie.kind !== 'brute' && zombie.kind !== 'boss') {
       zombie.state = 'stagger';
       zombie.attackTimer = 0.12;
     }
@@ -547,25 +724,10 @@ function handleShoot(
     const killed = zombie.hp <= 0;
     let cashAwarded = 0;
     if (killed) {
-      zombie.state = 'dead';
-      zombie.deathTimer = 0.55;
       cashAwarded = getKillCashReward(zombie.kind, hit.headshot, wId);
-      room.teamCash += cashAwarded;
-      room.totalCashEarned += cashAwarded;
-      player.kills++;
-      if (hit.headshot) player.headshots++;
-
-      room.killFeed.push({
-        id: `kf_${room.nextId++}`,
-        killer: player.name,
-        victim: ZOMBIE_SPECS[zombie.kind].label,
-        weapon: wSpec.name,
-        headshot: hit.headshot,
-        at: Date.now(),
-      });
+      killZombie(room, zombie, player.name, wSpec.name, cashAwarded, hit.headshot, player);
     } else if (hit.headshot) {
-      // small chip bonus on precision hit rewards skillful aim
-      const chip = 5;
+      const chip = 6;
       room.teamCash += chip;
       room.totalCashEarned += chip;
       cashAwarded = chip;
@@ -585,18 +747,26 @@ function handleShoot(
   }
 }
 
-function handleBuy(room: InternalRoom, player: PlayerSnapshot, itemId: string): { ok: boolean; reason?: string; itemName?: string; cost?: number; weaponId?: WeaponId } {
+function handleBuy(
+  room: InternalRoom,
+  player: PlayerSnapshot,
+  itemId: string
+): { ok: boolean; reason?: string; itemName?: string; cost?: number; weaponId?: WeaponId; eraLevel?: EraLevel } {
   const check = validatePurchase({
     itemId,
     teamCash: room.teamCash,
+    eraLevel: room.eraLevel,
     ownedWeapons: player.ownedWeapons,
     upgrades: room.upgrades,
     turretCount: room.turrets.length,
+    robots: room.robots,
     hp: player.hp,
     maxHp: player.maxHp,
     armor: player.armor,
     maxArmor: player.maxArmor,
     grenades: player.grenades,
+    mines: player.mines,
+    airstrikes: player.airstrikes,
   });
   if (!check.ok) {
     return { ok: false, reason: check.reason };
@@ -604,10 +774,42 @@ function handleBuy(room: InternalRoom, player: PlayerSnapshot, itemId: string): 
 
   const spec = SHOP_ITEMS.find((i) => i.id === itemId)!;
   room.teamCash -= check.cost;
+  let itemName = spec.name;
 
-  if (spec.weaponId) {
+  if (spec.isEraUpgrade && room.eraLevel < 4) {
+    room.eraLevel = (room.eraLevel + 1) as EraLevel;
+    itemName = `${ERAS[room.eraLevel].name}`;
+    broadcastToRoom(room, {
+      type: 'era:upgraded',
+      eraLevel: room.eraLevel,
+      name: ERAS[room.eraLevel].name,
+      buyerName: player.name,
+    });
+  } else if (spec.weaponId) {
     player.ownedWeapons.push(spec.weaponId);
     player.weaponId = spec.weaponId;
+  } else if (spec.robotKind) {
+    const rSpec = ROBOT_SPECS[spec.robotKind];
+    const rx = player.x + (Math.random() - 0.5) * 2.4;
+    const rz = player.z + (Math.random() - 0.5) * 2.4;
+    const pos = resolveCircleObstacles(rx, rz, 0.55, ARENA_OBSTACLES);
+    room.robots.push({
+      id: `bot_${room.nextId++}`,
+      kind: spec.robotKind,
+      ownerId: player.id,
+      x: pos.x,
+      y: spec.robotKind === 'drone' || spec.robotKind === 'medic' ? 2.15 : 0,
+      z: pos.z,
+      yaw: player.yaw,
+      hp: rSpec.maxHp,
+      maxHp: rSpec.maxHp,
+      cooldown: 0.4,
+      targetId: null,
+      actionBeamTarget: null,
+    });
+  } else if (itemId === 'ammo_single') {
+    const client = clients.get(player.id);
+    if (client) sendJson(client.ws, { type: 'ammo:refill', scope: 'single' });
   } else if (itemId === 'ammo_full') {
     const client = clients.get(player.id);
     if (client) sendJson(client.ws, { type: 'ammo:refill', scope: 'full' });
@@ -619,6 +821,10 @@ function handleBuy(room: InternalRoom, player: PlayerSnapshot, itemId: string): 
     player.alive = true;
   } else if (itemId === 'grenade_pack') {
     player.grenades = Math.min(6, player.grenades + 2);
+  } else if (itemId === 'mine_pack') {
+    player.mines = Math.min(6, player.mines + 2);
+  } else if (itemId === 'airstrike_call') {
+    player.airstrikes = Math.min(3, player.airstrikes + 1);
   } else if (itemId === 'deploy_turret') {
     const tx = player.x - Math.sin(player.yaw) * 1.4;
     const tz = player.z - Math.cos(player.yaw) * 1.4;
@@ -628,10 +834,10 @@ function handleBuy(room: InternalRoom, player: PlayerSnapshot, itemId: string): 
       x: pos.x,
       z: pos.z,
       yaw: player.yaw,
-      hp: 250,
-      maxHp: 250,
-      ammo: 180,
-      fireCooldown: 0.25,
+      hp: 260,
+      maxHp: 260,
+      ammo: 220,
+      fireCooldown: 0.22,
       targetId: null,
     });
   } else if (itemId === 'team_heal') {
@@ -651,12 +857,16 @@ function handleBuy(room: InternalRoom, player: PlayerSnapshot, itemId: string): 
       mate.maxHp += 25;
       mate.hp = Math.min(mate.maxHp, mate.hp + 25);
     }
+  } else if (itemId === 'upg_shock') {
+    room.upgrades.shockBarrierLevel++;
+  } else if (itemId === 'upg_robot') {
+    room.upgrades.robotPowerLevel++;
   }
 
   room.purchaseLog.push({
     id: `buy_${room.nextId++}`,
     buyerName: player.name,
-    itemName: spec.name,
+    itemName,
     price: check.cost,
     at: Date.now(),
   });
@@ -664,12 +874,202 @@ function handleBuy(room: InternalRoom, player: PlayerSnapshot, itemId: string): 
   broadcastToRoom(room, {
     type: 'shop:bought',
     buyerName: player.name,
-    itemName: spec.name,
+    itemName,
     price: check.cost,
     teamCash: room.teamCash,
   });
 
-  return { ok: true, itemName: spec.name, cost: check.cost, weaponId: spec.weaponId };
+  return { ok: true, itemName, cost: check.cost, weaponId: spec.weaponId, eraLevel: room.eraLevel };
+}
+
+function stepRobots(room: InternalRoom, dt: number, standingPlayers: PlayerSnapshot[]): void {
+  const powerMult = 1 + room.upgrades.robotPowerLevel * 0.25;
+  const aliveZombies = room.zombies.filter((z) => z.state !== 'dead' && z.hp > 0);
+
+  for (let i = 0; i < room.robots.length; i++) {
+    const bot = room.robots[i];
+    const spec = ROBOT_SPECS[bot.kind];
+    bot.cooldown = Math.max(0, bot.cooldown - dt);
+    bot.actionBeamTarget = null;
+
+    if (bot.kind === 'collector') {
+      // Chase nearest dropped pickup on the map and collect it for the squad
+      let best: PickupState | null = null;
+      let bestD = spec.range;
+      for (const pk of room.pickups) {
+        const d = Math.hypot(pk.x - bot.x, pk.z - bot.z);
+        if (d < bestD) {
+          bestD = d;
+          best = pk;
+        }
+      }
+      if (best) {
+        const dx = best.x - bot.x;
+        const dz = best.z - bot.z;
+        const d = Math.max(0.01, bestD);
+        bot.yaw = Math.atan2(dx, dz);
+        if (d > 1.0) {
+          const pos = resolveCircleObstacles(bot.x + (dx / d) * spec.speed * dt, bot.z + (dz / d) * spec.speed * dt, 0.45, ARENA_OBSTACLES);
+          bot.x = pos.x;
+          bot.z = pos.z;
+        } else {
+          const idx = room.pickups.indexOf(best);
+          if (idx >= 0) {
+            room.pickups.splice(idx, 1);
+            applyPickupEffect(room, best.kind, best.value, bot.ownerId, best.x, best.z, true);
+          }
+        }
+      } else if (standingPlayers.length > 0) {
+        const owner = room.players.get(bot.ownerId) || standingPlayers[0];
+        const tx = owner.x + Math.cos(i * 2.1 + Date.now() * 0.0008) * 3.0;
+        const tz = owner.z + Math.sin(i * 2.1 + Date.now() * 0.0008) * 3.0;
+        const dx = tx - bot.x;
+        const dz = tz - bot.z;
+        const d = Math.hypot(dx, dz);
+        if (d > 1.2) {
+          bot.yaw = Math.atan2(dx, dz);
+          const pos = resolveCircleObstacles(bot.x + (dx / d) * spec.speed * 0.65 * dt, bot.z + (dz / d) * spec.speed * 0.65 * dt, 0.45, ARENA_OBSTACLES);
+          bot.x = pos.x;
+          bot.z = pos.z;
+        }
+      }
+      continue;
+    }
+
+    if (bot.kind === 'medic') {
+      // Hover near the most injured or downed teammate and heal/revive them
+      const allPlayers = Array.from(room.players.values());
+      let patient = allPlayers[0];
+      let worstRatio = 2;
+      for (const p of allPlayers) {
+        const ratio = p.downed ? -1 : p.hp / Math.max(1, p.maxHp);
+        if (ratio < worstRatio) {
+          worstRatio = ratio;
+          patient = p;
+        }
+      }
+      if (patient) {
+        const tx = patient.x + 1.8 * Math.cos(Date.now() * 0.001 + i);
+        const tz = patient.z + 1.8 * Math.sin(Date.now() * 0.001 + i);
+        bot.x += (tx - bot.x) * Math.min(1, dt * 2.8);
+        bot.z += (tz - bot.z) * Math.min(1, dt * 2.8);
+        bot.y = 2.15 + Math.sin(Date.now() * 0.004 + i) * 0.16;
+        bot.yaw = Math.atan2(patient.x - bot.x, patient.z - bot.z);
+
+        const dist = Math.hypot(patient.x - bot.x, patient.z - bot.z);
+        if (dist <= spec.range && (patient.downed || patient.hp < patient.maxHp || patient.armor < patient.maxArmor)) {
+          bot.actionBeamTarget = { x: patient.x, y: 1.15, z: patient.z };
+          if (bot.cooldown <= 0) {
+            bot.cooldown = 0.65;
+            if (patient.downed) {
+              patient.reviveProgress = Math.min(1, patient.reviveProgress + 0.35 * powerMult);
+              if (patient.reviveProgress >= 1) {
+                patient.downed = false;
+                patient.reviveProgress = 0;
+                patient.hp = Math.round(patient.maxHp * 0.55);
+              }
+            } else {
+              patient.hp = Math.min(patient.maxHp, patient.hp + Math.round(7 * powerMult));
+              patient.armor = Math.min(patient.maxArmor, patient.armor + Math.round(4 * powerMult));
+            }
+            room.pendingBeams.push({
+              x1: bot.x,
+              y1: bot.y - 0.15,
+              z1: bot.z,
+              x2: patient.x,
+              y2: 1.2,
+              z2: patient.z,
+              color: 0x22c55e,
+              kind: 'medic',
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    // Combat Robots: Drone & Mech
+    let nearest: ZombieSnapshot | null = null;
+    let nearDist = spec.range;
+    for (const z of aliveZombies) {
+      const d = Math.hypot(z.x - bot.x, z.z - bot.z);
+      // Mech prioritizes boss/brute targets inside range
+      const score = bot.kind === 'mech' && (z.kind === 'boss' || z.kind === 'brute') ? d * 0.55 : d;
+      if (score < nearDist) {
+        nearDist = score;
+        nearest = z;
+      }
+    }
+
+    if (bot.kind === 'drone') {
+      const owner = room.players.get(bot.ownerId) || standingPlayers[0];
+      if (owner) {
+        const ang = Date.now() * 0.0012 + i * 2.2;
+        const tx = owner.x + Math.cos(ang) * 2.7;
+        const tz = owner.z + Math.sin(ang) * 2.7;
+        bot.x += (tx - bot.x) * Math.min(1, dt * 3.0);
+        bot.z += (tz - bot.z) * Math.min(1, dt * 3.0);
+        bot.y = 2.45 + Math.sin(Date.now() * 0.005 + i) * 0.2;
+      }
+    } else if (bot.kind === 'mech') {
+      if (nearest) {
+        const dist = Math.hypot(nearest.x - bot.x, nearest.z - bot.z);
+        if (dist > 7.5) {
+          const dx = nearest.x - bot.x;
+          const dz = nearest.z - bot.z;
+          const pos = resolveCircleObstacles(
+            bot.x + (dx / dist) * spec.speed * dt,
+            bot.z + (dz / dist) * spec.speed * dt,
+            0.78,
+            ARENA_OBSTACLES
+          );
+          bot.x = pos.x;
+          bot.z = pos.z;
+        }
+      }
+    }
+
+    if (nearest) {
+      bot.targetId = nearest.id;
+      bot.yaw = Math.atan2(nearest.x - bot.x, nearest.z - bot.z);
+      if (bot.cooldown <= 0) {
+        bot.cooldown = 1 / spec.fireRate;
+        const dmg = Math.round(spec.damage * powerMult);
+        nearest.hp = Math.max(0, nearest.hp - dmg);
+        nearest.hitFlash = 0.09;
+        const killed = nearest.hp <= 0;
+        let cashAwarded = 0;
+        if (killed) {
+          cashAwarded = Math.round(ZOMBIE_SPECS[nearest.kind].cashReward * 0.9);
+          killZombie(room, nearest, spec.name, spec.name, cashAwarded, false);
+        }
+        room.pendingBeams.push({
+          x1: bot.x,
+          y1: bot.kind === 'drone' ? bot.y - 0.1 : 1.55,
+          z1: bot.z,
+          x2: nearest.x,
+          y2: nearest.y + nearest.height * 0.58,
+          z2: nearest.z,
+          color: bot.kind === 'drone' ? 0x38bdf8 : 0x06e6ff,
+          kind: bot.kind === 'drone' ? 'drone' : 'mech',
+        });
+        room.pendingHits.push({
+          shooterId: bot.id,
+          zombieId: nearest.id,
+          x: nearest.x,
+          y: nearest.y + nearest.height * 0.58,
+          z: nearest.z,
+          damage: dmg,
+          headshot: false,
+          killed,
+          cashAwarded,
+          isRobot: true,
+        });
+      }
+    } else {
+      bot.targetId = null;
+    }
+  }
 }
 
 function stepRoom(room: InternalRoom, dt: number): void {
@@ -686,7 +1086,32 @@ function stepRoom(room: InternalRoom, dt: number): void {
     room.elapsedSeconds += dt;
     const aliveZombies = room.zombies.filter((z) => z.state !== 'dead' && z.hp > 0);
 
-    // Spawn zombies up to concurrent limit
+    // Spawn Boss on every 5th wave!
+    if (room.wavePlan.hasBoss && !room.bossSpawnedForWave && room.zombiesRemainingToSpawn <= Math.floor(room.wavePlan.totalCount * 0.7)) {
+      room.bossSpawnedForWave = true;
+      const stats = createZombieStats('boss', room.wavePlan);
+      room.zombies.push({
+        id: `boss_${room.nextId++}`,
+        kind: 'boss',
+        x: 0,
+        y: 0,
+        z: -20.5,
+        yaw: 0,
+        hp: stats.hp,
+        maxHp: stats.hp,
+        speed: stats.speed,
+        radius: stats.radius,
+        height: stats.height,
+        state: 'chase',
+        attackTimer: 0,
+        hitFlash: 0,
+        targetPlayerId: null,
+        deathTimer: 0,
+      });
+      broadcastToRoom(room, { type: 'wave:boss', wave: room.wave });
+    }
+
+    // Regular zombie spawns
     if (room.zombiesRemainingToSpawn > 0 && aliveZombies.length < room.wavePlan.maxSimultaneous) {
       room.spawnTimer -= dt;
       if (room.spawnTimer <= 0) {
@@ -720,7 +1145,7 @@ function stepRoom(room: InternalRoom, dt: number): void {
       }
     }
 
-    // Revive downed teammates if another standing teammate is close
+    // Revive downed teammates
     const activePlayers = Array.from(room.players.values());
     for (const mate of activePlayers) {
       if (!mate.downed) continue;
@@ -745,15 +1170,42 @@ function stepRoom(room: InternalRoom, dt: number): void {
     }
 
     const standingPlayers = activePlayers.filter((p) => p.alive && !p.downed);
-
-    // Check total squad defeat
     if (standingPlayers.length === 0) {
       room.phase = 'gameover';
       broadcastToRoom(room, { type: 'game:over', wave: room.wave, bestWave: room.bestWave });
       return;
     }
 
-    // Update zombies AI with attack token pool & distinct archetype policies
+    // Bunker Shock Barrier zap (Era III+ upgrade)
+    if (room.upgrades.shockBarrierLevel > 0) {
+      room.shockTimer -= dt;
+      if (room.shockTimer <= 0) {
+        room.shockTimer = 1.1;
+        const zapDmg = 28 * room.upgrades.shockBarrierLevel;
+        for (const z of room.zombies) {
+          if (z.state === 'dead' || z.hp <= 0) continue;
+          if (z.z < -11.5 && z.z > -24 && Math.abs(z.x) < 11.5) {
+            z.hp = Math.max(0, z.hp - zapDmg);
+            z.hitFlash = 0.14;
+            room.pendingBeams.push({
+              x1: Math.sign(z.x || 1) * 10.5,
+              y1: 1.8,
+              z1: -18,
+              x2: z.x,
+              y2: 1.1,
+              z2: z.z,
+              color: 0x38e8ff,
+              kind: 'shock',
+            });
+            if (z.hp <= 0) {
+              killZombie(room, z, 'Şok Bariyeri', 'Bunker Şok', ZOMBIE_SPECS[z.kind].cashReward, false);
+            }
+          }
+        }
+      }
+    }
+
+    // Update zombies AI
     for (let i = room.zombies.length - 1; i >= 0; i--) {
       const z = room.zombies[i];
       z.hitFlash = Math.max(0, z.hitFlash - dt);
@@ -767,8 +1219,6 @@ function stepRoom(room: InternalRoom, dt: number): void {
       }
 
       const spec = ZOMBIE_SPECS[z.kind];
-
-      // Choose nearest standing player
       let target = standingPlayers[0];
       let bestDist = Infinity;
       for (const p of standingPlayers) {
@@ -798,9 +1248,7 @@ function stepRoom(room: InternalRoom, dt: number): void {
         if (z.attackTimer <= 0) {
           z.state = 'attack';
           z.attackTimer = spec.attackCooldown * 0.45;
-
           if (z.kind === 'spitter') {
-            // Launch glowing acid glob toward player
             const flightTime = Math.min(1.1, Math.max(0.35, dist / 14.5));
             room.projectiles.push({
               id: `acid_${room.nextId++}`,
@@ -814,7 +1262,7 @@ function stepRoom(room: InternalRoom, dt: number): void {
               ownerId: z.id,
               ttl: flightTime + 0.5,
             });
-          } else if (dist <= spec.attackRange + 0.65) {
+          } else if (dist <= spec.attackRange + 0.7) {
             const scaledDmg = Math.round(spec.damage * room.wavePlan.damageMult);
             const res = applyIncomingDamage(target.hp, target.armor, scaledDmg);
             target.hp = res.hp;
@@ -837,13 +1285,10 @@ function stepRoom(room: InternalRoom, dt: number): void {
 
       if (z.state === 'attack') {
         z.attackTimer -= dt;
-        if (z.attackTimer <= 0) {
-          z.state = 'chase';
-        }
+        if (z.attackTimer <= 0) z.state = 'chase';
         continue;
       }
 
-      // Chase behavior differs per archetype
       const wantsAttack =
         z.kind === 'spitter'
           ? dist <= spec.attackRange && dist >= 4.2 && z.attackTimer <= 0
@@ -856,22 +1301,18 @@ function stepRoom(room: InternalRoom, dt: number): void {
       }
 
       z.attackTimer = Math.max(0, z.attackTimer - dt);
-
       let moveX = dirX;
       let moveZ = dirZ;
 
-      // Spitters keep mid-range & strafe slightly
       if (z.kind === 'spitter' && dist < 7.0) {
         moveX = -dirX * 0.45 + -dirZ * 0.65;
         moveZ = -dirZ * 0.45 + dirX * 0.65;
       } else if (z.kind === 'runner') {
-        // Runners weave laterally when approaching
-        const weave = Math.sin(Date.now() * 0.005 + i) * 0.32;
+        const weave = Math.sin(Date.now() * 0.005 + i) * 0.3;
         moveX += -dirZ * weave;
         moveZ += dirX * weave;
       }
 
-      // Soft separation force against nearby zombies so hordes spread organically
       for (let j = 0; j < room.zombies.length; j++) {
         if (i === j) continue;
         const other = room.zombies[j];
@@ -889,19 +1330,82 @@ function stepRoom(room: InternalRoom, dt: number): void {
       }
 
       const mLen = Math.hypot(moveX, moveZ) || 1;
-      const stepX = z.x + (moveX / mLen) * z.speed * dt;
-      const stepZ = z.z + (moveZ / mLen) * z.speed * dt;
-      const resolved = resolveCircleObstacles(stepX, stepZ, z.radius, ARENA_OBSTACLES);
+      const slowMult = room.upgrades.shockBarrierLevel > 0 && z.z < -11.5 && z.z > -24 && Math.abs(z.x) < 11.5 ? 0.58 : 1;
+      const resolved = resolveCircleObstacles(
+        z.x + (moveX / mLen) * z.speed * slowMult * dt,
+        z.z + (moveZ / mLen) * z.speed * slowMult * dt,
+        z.radius,
+        ARENA_OBSTACLES
+      );
       z.x = resolved.x;
       z.z = resolved.z;
     }
 
-    // Update automated turrets
+    // Step proximity mines
+    for (let mIdx = room.mines.length - 1; mIdx >= 0; mIdx--) {
+      const m = room.mines[mIdx];
+      m.ttl -= dt;
+      if (m.ttl <= 0) {
+        room.mines.splice(mIdx, 1);
+        continue;
+      }
+      let triggered = false;
+      for (const z of room.zombies) {
+        if (z.state === 'dead' || z.hp <= 0) continue;
+        if (Math.hypot(z.x - m.x, z.z - m.z) <= 2.25) {
+          triggered = true;
+          break;
+        }
+      }
+      if (triggered) {
+        room.mines.splice(mIdx, 1);
+        triggerExplosion(room, m.x, 0.35, m.z, 6.4, 340, m.ownerId, 'mine');
+      }
+    }
+
+    // Step airstrike salvos
+    for (let aIdx = room.airstrikes.length - 1; aIdx >= 0; aIdx--) {
+      const a = room.airstrikes[aIdx];
+      a.timer -= dt;
+      a.nextSalvoIn -= dt;
+      if (a.nextSalvoIn <= 0 && a.salvosLeft > 0) {
+        a.salvosLeft--;
+        a.nextSalvoIn = 0.65;
+        const ox = a.x + (Math.random() - 0.5) * 6.5;
+        const oz = a.z + (Math.random() - 0.5) * 6.5;
+        triggerExplosion(room, ox, 0.4, oz, 8.2, 460, 'team', 'airstrike');
+      }
+      if (a.salvosLeft <= 0) {
+        room.airstrikes.splice(aIdx, 1);
+      }
+    }
+
+    // Step player pickup collection
+    for (let pIdx = room.pickups.length - 1; pIdx >= 0; pIdx--) {
+      const pk = room.pickups[pIdx];
+      pk.ttl -= dt;
+      if (pk.ttl <= 0) {
+        room.pickups.splice(pIdx, 1);
+        continue;
+      }
+      for (const p of standingPlayers) {
+        if (Math.hypot(p.x - pk.x, p.z - pk.z) <= 2.1) {
+          room.pickups.splice(pIdx, 1);
+          applyPickupEffect(room, pk.kind, pk.value, p.id, pk.x, pk.z, false);
+          break;
+        }
+      }
+    }
+
+    // Step helper robots
+    stepRobots(room, dt, standingPlayers);
+
+    // Step turrets
     for (let tIdx = room.turrets.length - 1; tIdx >= 0; tIdx--) {
       const t = room.turrets[tIdx];
       t.fireCooldown -= dt;
       let nearest: ZombieSnapshot | null = null;
-      let nearDist = 20;
+      let nearDist = 22;
       for (const z of room.zombies) {
         if (z.state === 'dead' || z.hp <= 0) continue;
         const d = Math.hypot(z.x - t.x, z.z - t.z);
@@ -914,27 +1418,16 @@ function stepRoom(room: InternalRoom, dt: number): void {
         t.targetId = nearest.id;
         t.yaw = Math.atan2(nearest.x - t.x, nearest.z - t.z);
         if (t.fireCooldown <= 0 && t.ammo > 0) {
-          t.fireCooldown = 0.24;
+          t.fireCooldown = 0.22;
           t.ammo--;
-          const dmg = Math.round(28 * (1 + room.upgrades.damageLevel * 0.15));
+          const dmg = Math.round(30 * (1 + room.upgrades.damageLevel * 0.15));
           nearest.hp = Math.max(0, nearest.hp - dmg);
           nearest.hitFlash = 0.09;
           const killed = nearest.hp <= 0;
           let cashAwarded = 0;
           if (killed) {
-            nearest.state = 'dead';
-            nearest.deathTimer = 0.55;
             cashAwarded = Math.round(ZOMBIE_SPECS[nearest.kind].cashReward * 0.85);
-            room.teamCash += cashAwarded;
-            room.totalCashEarned += cashAwarded;
-            room.killFeed.push({
-              id: `kf_${room.nextId++}`,
-              killer: 'Oto-Taret',
-              victim: ZOMBIE_SPECS[nearest.kind].label,
-              weapon: 'Taret',
-              headshot: false,
-              at: Date.now(),
-            });
+            killZombie(room, nearest, 'Oto-Taret', 'Taret', cashAwarded, false);
           }
           room.pendingHits.push({
             shooterId: t.id,
@@ -952,9 +1445,7 @@ function stepRoom(room: InternalRoom, dt: number): void {
       } else {
         t.targetId = null;
       }
-      if (t.ammo <= 0) {
-        room.turrets.splice(tIdx, 1);
-      }
+      if (t.ammo <= 0) room.turrets.splice(tIdx, 1);
     }
 
     // Check wave completion
@@ -969,18 +1460,35 @@ function stepRoom(room: InternalRoom, dt: number): void {
     }
   }
 
-  // Update projectiles (acid & grenades)
+  // Update projectiles (acid, grenade, MGL launcher, plasma)
   for (let i = room.projectiles.length - 1; i >= 0; i--) {
     const pr = room.projectiles[i];
     pr.ttl -= dt;
-    pr.vy -= 9.8 * dt;
+    if (pr.kind !== 'plasma') {
+      pr.vy -= 9.8 * dt;
+    }
     pr.x += pr.vx * dt;
     pr.y += pr.vy * dt;
     pr.z += pr.vz * dt;
 
-    if (pr.y <= 0.12 || pr.ttl <= 0) {
+    let hitEnemy = false;
+    if (pr.kind === 'launcher' || pr.kind === 'plasma') {
+      for (const z of room.zombies) {
+        if (z.state === 'dead' || z.hp <= 0) continue;
+        if (Math.hypot(z.x - pr.x, z.z - pr.z) <= z.radius + 0.55 && Math.abs(pr.y - (z.y + z.height * 0.5)) <= 1.15) {
+          hitEnemy = true;
+          break;
+        }
+      }
+    }
+
+    if (hitEnemy || pr.y <= 0.14 || pr.ttl <= 0) {
       if (pr.kind === 'grenade') {
         triggerExplosion(room, pr.x, 0.4, pr.z, 6.2, 240, pr.ownerId, 'grenade');
+      } else if (pr.kind === 'launcher') {
+        triggerExplosion(room, pr.x, 0.45, pr.z, 5.6, Math.round(245 * (1 + room.upgrades.damageLevel * 0.18)), pr.ownerId, 'launcher');
+      } else if (pr.kind === 'plasma') {
+        triggerExplosion(room, pr.x, Math.max(0.4, pr.y), pr.z, 3.3, Math.round(145 * (1 + room.upgrades.damageLevel * 0.18)), pr.ownerId, 'plasma');
       } else {
         triggerExplosion(room, pr.x, 0.25, pr.z, 2.8, Math.round(16 * room.wavePlan.damageMult), pr.ownerId, 'acid');
       }
@@ -988,15 +1496,18 @@ function stepRoom(room: InternalRoom, dt: number): void {
     }
   }
 
-  // Broadcast snapshot & transient combat events
   broadcastToRoom(room, {
     type: 'room:state',
     state: buildSnapshot(room),
     hits: room.pendingHits.length > 0 ? room.pendingHits : undefined,
     explosions: room.pendingExplosions.length > 0 ? room.pendingExplosions : undefined,
+    beams: room.pendingBeams.length > 0 ? room.pendingBeams : undefined,
+    pickups: room.pendingPickups.length > 0 ? room.pendingPickups : undefined,
   });
   room.pendingHits = [];
   room.pendingExplosions = [];
+  room.pendingBeams = [];
+  room.pendingPickups = [];
 }
 
 const app = express();
@@ -1044,7 +1555,7 @@ wss.on('connection', (ws) => {
     const now = Date.now();
     if (now - client.lastMsgAt < 1000) {
       client.msgBurst++;
-      if (client.msgBurst > 120) return; // gentle flood guard
+      if (client.msgBurst > 120) return;
     } else {
       client.lastMsgAt = now;
       client.msgBurst = 0;
@@ -1060,17 +1571,14 @@ wss.on('connection', (ws) => {
     }
 
     const type = String(msg.type || '');
-
     if (type === 'ping') {
       sendJson(ws, { type: 'pong', t: Number(msg.t) || now });
       return;
     }
-
     if (type === 'rooms:list') {
       sendJson(ws, { type: 'rooms:list', rooms: listOpenRooms() });
       return;
     }
-
     if (type === 'room:create') {
       removePlayerFromRoom(client);
       if (rooms.size >= MAX_ROOMS) {
@@ -1084,7 +1592,6 @@ wss.on('connection', (ws) => {
       sendJson(ws, { type: 'room:joined', state: buildSnapshot(room), solo });
       return;
     }
-
     if (type === 'room:join') {
       const code = String(msg.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
       const room = rooms.get(code);
@@ -1102,7 +1609,6 @@ wss.on('connection', (ws) => {
       broadcastToRoom(room, { type: 'room:state', state: buildSnapshot(room) });
       return;
     }
-
     if (type === 'room:leave') {
       removePlayerFromRoom(client);
       sendJson(ws, { type: 'rooms:list', rooms: listOpenRooms() });
@@ -1125,19 +1631,13 @@ wss.on('connection', (ws) => {
         player.x = clamped.x;
         player.z = clamped.z;
       }
-      if (Number.isFinite(ny)) {
-        player.y = Math.max(0, Math.min(3.5, ny));
-      }
+      if (Number.isFinite(ny)) player.y = Math.max(0, Math.min(3.5, ny));
       if (Number.isFinite(Number(msg.yaw))) player.yaw = Number(msg.yaw);
-      if (Number.isFinite(Number(msg.pitch))) {
-        player.pitch = Math.max(-1.45, Math.min(1.45, Number(msg.pitch)));
-      }
+      if (Number.isFinite(Number(msg.pitch))) player.pitch = Math.max(-1.45, Math.min(1.45, Number(msg.pitch)));
       if (typeof msg.crouching === 'boolean') player.crouching = msg.crouching;
       if (typeof msg.sprinting === 'boolean') player.sprinting = msg.sprinting;
       const wid = msg.weaponId as WeaponId;
-      if (wid && player.ownedWeapons.includes(wid)) {
-        player.weaponId = wid;
-      }
+      if (wid && player.ownedWeapons.includes(wid)) player.weaponId = wid;
       return;
     }
 
@@ -1176,6 +1676,60 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    if (type === 'player:mine') {
+      if (player.downed || player.mines <= 0 || room.mines.length >= 12) return;
+      player.mines--;
+      const mx = player.x - Math.sin(player.yaw) * 1.1;
+      const mz = player.z - Math.cos(player.yaw) * 1.1;
+      const pos = resolveCircleObstacles(mx, mz, 0.35, ARENA_OBSTACLES);
+      room.mines.push({ id: `mn_${room.nextId++}`, ownerId: player.id, x: pos.x, z: pos.z, armed: true, ttl: 90 });
+      return;
+    }
+
+    if (type === 'player:airstrike') {
+      if (player.downed || player.airstrikes <= 0) return;
+      player.airstrikes--;
+      const alive = room.zombies.filter((z) => z.state !== 'dead' && z.hp > 0);
+      let ax = player.x - Math.sin(player.yaw) * 12;
+      let az = player.z - Math.cos(player.yaw) * 12;
+      if (alive.length > 0) {
+        const target = alive[0];
+        ax = target.x;
+        az = target.z;
+      }
+      room.airstrikes.push({
+        id: `as_${room.nextId++}`,
+        x: ax,
+        z: az,
+        timer: 2.2,
+        salvosLeft: 3,
+        nextSalvoIn: 0.75,
+      });
+      broadcastToRoom(room, { type: 'airstrike:called', x: ax, z: az, by: player.name });
+      return;
+    }
+
+    if (type === 'ammo:station') {
+      const stationId = String(msg.stationId || '');
+      const st = AMMO_STATIONS.find((s) => s.id === stationId);
+      if (!st) return;
+      if (Math.hypot(player.x - st.x, player.z - st.z) > AMMO_STATION_INTERACT_RADIUS + 0.8) return;
+      if (room.teamCash < st.cost) {
+        sendJson(ws, { type: 'error', message: `Cephane için $${st.cost} gerekli.` });
+        return;
+      }
+      room.teamCash -= st.cost;
+      sendJson(ws, { type: 'ammo:refill', scope: 'full' });
+      broadcastToRoom(room, {
+        type: 'shop:bought',
+        buyerName: player.name,
+        itemName: st.label,
+        price: st.cost,
+        teamCash: room.teamCash,
+      });
+      return;
+    }
+
     if (type === 'shop:buy') {
       const result = handleBuy(room, player, String(msg.itemId || ''));
       sendJson(ws, { type: 'shop:result', itemId: String(msg.itemId || ''), ...result });
@@ -1183,16 +1737,12 @@ wss.on('connection', (ws) => {
     }
 
     if (type === 'game:restart') {
-      if (player.isHost || room.phase === 'gameover') {
-        restartMatch(room);
-      }
+      if (player.isHost || room.phase === 'gameover') restartMatch(room);
       return;
     }
 
     if (type === 'wave:skip_intermission') {
-      if (room.phase === 'intermission' && player.isHost) {
-        startWave(room, room.wave + 1);
-      }
+      if (room.phase === 'intermission' && player.isHost) startWave(room, room.wave + 1);
     }
   });
 
@@ -1200,14 +1750,12 @@ wss.on('connection', (ws) => {
     removePlayerFromRoom(client);
     clients.delete(clientId);
   });
-
   ws.on('error', () => {
     removePlayerFromRoom(client);
     clients.delete(clientId);
   });
 });
 
-// Authoritative room simulation loop (20Hz)
 setInterval(() => {
   const now = Date.now();
   for (const room of rooms.values()) {

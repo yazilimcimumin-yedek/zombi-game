@@ -1,8 +1,11 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
+  AMMO_STATION_INTERACT_RADIUS,
+  AMMO_STATIONS,
   ARENA_OBSTACLES,
   BARREL_SPAWN_POINTS,
+  ERAS,
   GRAVITY,
   JUMP_VELOCITY,
   MAX_TURRETS,
@@ -19,12 +22,16 @@ import {
 import { GameNetworkClient } from '../network';
 import { resolveCircleObstacles } from '../rules';
 import {
+  BeamEvent,
+  EraLevel,
   ExplosionEvent,
   GamePhase,
   HitResultEvent,
   HudSnapshot,
   LanInfo,
+  PickupEvent,
   PlayerSnapshot,
+  RobotState,
   RoomStateSnapshot,
   RoomSummary,
   WeaponId,
@@ -34,8 +41,12 @@ import { ProceduralAudio } from './audio';
 import { createMaterialLibrary, MaterialLibrary } from './materials';
 import {
   ArticulatedPlayer,
+  ArticulatedRobot,
   ArticulatedZombie,
+  buildMineModel,
+  buildPickupModel,
   buildQuarantineWorld,
+  buildRobotModel,
   buildTeammateModel,
   buildTurretModel,
   buildZombieModel,
@@ -118,6 +129,10 @@ export class QuarantineEngine {
   private zombieMeshes = new Map<string, { model: ArticulatedZombie; targetX: number; targetZ: number; targetYaw: number; snap: ZombieSnapshot; animPhase: number }>();
   private teammateMeshes = new Map<string, { model: ArticulatedPlayer; targetX: number; targetY: number; targetZ: number; targetYaw: number; snap: PlayerSnapshot; animPhase: number }>();
   private turretMeshes = new Map<string, THREE.Group>();
+  private robotMeshes = new Map<string, { model: ArticulatedRobot; targetX: number; targetY: number; targetZ: number; targetYaw: number; snap: RobotState; phase: number }>();
+  private pickupMeshes = new Map<string, THREE.Group>();
+  private mineMeshes = new Map<string, THREE.Group>();
+  private airstrikeMarkers = new Map<string, THREE.Mesh>();
   private projectileMeshes = new Map<string, THREE.Mesh>();
 
   // Pooled particles (zero-GC)
@@ -125,6 +140,8 @@ export class QuarantineEngine {
   private particles: ParticleSlot[] = [];
   private particleCursor = 0;
   private tracers: TracerSlot[] = [];
+  private lastEraVisual: EraLevel = 1;
+  private groanCooldown = 3.5;
   private ashPoints: THREE.Points;
   private mistPoints: THREE.Points;
 
@@ -159,8 +176,12 @@ export class QuarantineEngine {
   // Weapon state
   private activeWeapon: WeaponId = 'm9';
   private ownedWeapons: WeaponId[] = ['m9'];
-  private magAmmo: Record<WeaponId, number> = { m9: 15, mp5: 30, m4a1: 30, benelli: 8, awp: 5, mg4: 75 };
-  private reserveAmmo: Record<WeaponId, number> = { m9: 90, mp5: 180, m4a1: 180, benelli: 48, awp: 30, mg4: 225 };
+  private magAmmo: Record<WeaponId, number> = {
+    m9: 15, mp5: 30, benelli: 8, m4a1: 30, ak47: 30, awp: 5, vector: 36, mg4: 75, mgl: 6, plasma: 24, railgun: 4,
+  };
+  private reserveAmmo: Record<WeaponId, number> = {
+    m9: 90, mp5: 180, benelli: 48, m4a1: 180, ak47: 150, awp: 30, vector: 216, mg4: 225, mgl: 24, plasma: 120, railgun: 28,
+  };
   private fireCooldown = 0;
   private reloading = false;
   private reloadTimer = 0;
@@ -434,7 +455,7 @@ export class QuarantineEngine {
         this.showBanner(`DALGA ${state.wave} BAŞLADI`);
         this.emitHud();
       },
-      onRoomState: (state, hits, explosions) => {
+      onRoomState: (state, hits, explosions, beams, pickups) => {
         this.roomState = state;
         const me = state.players.find((p) => p.id === this.playerId);
         if (me) {
@@ -463,21 +484,43 @@ export class QuarantineEngine {
             this.phase = 'playing';
           }
         }
+        this.audio.setWaveActive(state.phase === 'playing');
         if (hits) this.processHitEvents(hits);
         if (explosions) this.processExplosions(explosions);
+        if (beams) this.processBeams(beams);
+        if (pickups) this.processPickups(pickups);
+        this.syncEraVisuals(state.eraLevel, state.upgrades.shockBarrierLevel > 0);
         this.syncWorldEntities(state);
       },
       onWaveStart: (wave) => {
         this.audio.playWaveHorn(false);
+        this.audio.setWaveActive(true);
         this.showBanner(`DALGA ${wave} BAŞLADI`);
         this.phase = 'playing';
       },
       onWaveClear: (wave, bonus) => {
         this.audio.playWaveHorn(true);
+        this.audio.setWaveActive(false);
         this.showBanner(`DALGA ${wave} TEMİZLENDİ · +$${bonus}`);
+      },
+      onWaveBoss: (wave) => {
+        this.audio.playBossSiren();
+        this.showBanner(`DİKKAT: DALGA ${wave} — KIZIL ALFA BOSS!`);
+        this.trauma = Math.min(1, this.trauma + 0.55);
+      },
+      onEraUpgraded: (eraLevel, name, buyerName) => {
+        this.audio.playEraUpgrade();
+        this.syncEraVisuals(eraLevel, (this.roomState?.upgrades.shockBarrierLevel ?? 0) > 0);
+        this.showBanner(`ÇAĞ ${eraLevel}: ${name.toUpperCase()}`);
+        this.cb.onShopToast(`${buyerName} takımı ${name} seviyesine yükseltti!`);
+      },
+      onAirstrikeCalled: (_x, _z, by) => {
+        this.audio.playAirstrikeIncoming();
+        this.showBanner(`TOPÇU HAVA DESTEĞİ — ${by.toUpperCase()}`);
       },
       onGameOver: () => {
         this.phase = 'gameover';
+        this.audio.setWaveActive(false);
         this.shopOpen = false;
         this.exitPointerLock();
         document.body.dataset.state = 'gameover';
@@ -512,11 +555,22 @@ export class QuarantineEngine {
       onAmmoRefill: (scope) => {
         if (scope === 'reset') {
           this.resetLocalAmmo();
+        } else if (scope === 'single') {
+          const w = WEAPONS[this.activeWeapon];
+          this.reserveAmmo[this.activeWeapon] = Math.min(w.reserveMax, this.reserveAmmo[this.activeWeapon] + w.magSize * 2);
+          this.audio.playPickup('ammo');
+        } else if (scope === 'bonus') {
+          for (const wid of this.ownedWeapons) {
+            const w = WEAPONS[wid];
+            this.reserveAmmo[wid] = Math.min(w.reserveMax, this.reserveAmmo[wid] + w.magSize);
+          }
+          this.audio.playPickup('ammo');
         } else {
           for (const wid of this.ownedWeapons) {
             this.magAmmo[wid] = WEAPONS[wid].magSize;
             this.reserveAmmo[wid] = WEAPONS[wid].reserveMax;
           }
+          this.audio.playPickup('ammo');
         }
       },
     });
@@ -635,13 +689,54 @@ export class QuarantineEngine {
     }
   }
 
+  private syncEraVisuals(eraLevel: EraLevel, shockOn: boolean): void {
+    this.world.shockGroup.visible = shockOn;
+    if (eraLevel !== this.lastEraVisual) {
+      this.lastEraVisual = eraLevel;
+      const hex = ERAS[eraLevel].color;
+      this.world.shopHoloMat.color.set(hex);
+      this.world.shopHoloMat.emissive.set(hex);
+      this.world.shopLight.color.set(hex);
+    }
+  }
+
+  private processBeams(beams: BeamEvent[]): void {
+    for (const b of beams) {
+      _v1.set(b.x1, b.y1, b.z1);
+      _v2.set(b.x2, b.y2, b.z2);
+      this.addTracer(_v1, _v2, b.color);
+      if (b.kind === 'drone') {
+        this.audio.playRobotShot('drone');
+      } else if (b.kind === 'mech') {
+        this.audio.playRobotShot('mech');
+      }
+      if (b.kind === 'rail') {
+        this.spawnParticles(b.x2, b.y2, b.z2, 14, 0x22d3ee, 7.5, 1.1, 6, 0.36);
+      } else if (b.kind === 'shock') {
+        this.spawnParticles(b.x2, b.y2, b.z2, 6, 0x38bdf8, 4.5, 0.7, 5, 0.25);
+      }
+    }
+  }
+
+  private processPickups(pickups: PickupEvent[]): void {
+    for (const p of pickups) {
+      if (p.playerId === this.playerId || p.byRobot) {
+        this.audio.playPickup(p.kind);
+      }
+      const c = p.kind === 'ammo' ? 0x4ade80 : p.kind === 'cash' ? 0xfbbf24 : 0xef4444;
+      this.spawnParticles(p.x, 0.6, p.z, 10, c, 4.2, 0.8, 6, 0.35);
+    }
+  }
+
   private processExplosions(explosions: ExplosionEvent[]): void {
     for (const ex of explosions) {
       if (ex.kind === 'acid') {
         this.spawnParticles(ex.x, 0.3, ex.z, 18, 0x9bff2e, 5.5, 1.4, 9, 0.55);
+      } else if (ex.kind === 'plasma') {
+        this.spawnParticles(ex.x, ex.y + 0.2, ex.z, 22, 0x06b6d4, 7.2, 1.4, 4, 0.42);
       } else {
         this.audio.playExplosion();
-        this.trauma = Math.min(1, this.trauma + 0.55);
+        this.trauma = Math.min(1, this.trauma + (ex.kind === 'airstrike' ? 0.75 : 0.55));
         this.spawnParticles(ex.x, ex.y + 0.3, ex.z, 34, 0xff8c24, 10.5, 2.2, 8, 0.65);
         this.spawnParticles(ex.x, ex.y + 0.6, ex.z, 18, 0x3b3d42, 6.5, 2.9, -2.5, 0.9);
       }
@@ -732,18 +827,108 @@ export class QuarantineEngine {
       }
     }
 
-    // Sync projectiles (acid globs & grenades)
+    // Sync companion robots
+    const seenR = new Set<string>();
+    for (const r of state.robots) {
+      seenR.add(r.id);
+      let entry = this.robotMeshes.get(r.id);
+      if (!entry) {
+        const model = buildRobotModel(r.kind, this.mats);
+        model.group.position.set(r.x, r.y, r.z);
+        this.scene.add(model.group);
+        entry = { model, targetX: r.x, targetY: r.y, targetZ: r.z, targetYaw: r.yaw, snap: r, phase: Math.random() * 6 };
+        this.robotMeshes.set(r.id, entry);
+      }
+      entry.targetX = r.x;
+      entry.targetY = r.y;
+      entry.targetZ = r.z;
+      entry.targetYaw = r.yaw;
+      entry.snap = r;
+    }
+    for (const [id, entry] of this.robotMeshes) {
+      if (!seenR.has(id)) {
+        this.scene.remove(entry.model.group);
+        this.robotMeshes.delete(id);
+      }
+    }
+
+    // Sync ground pickups (ammo, cash, medkits)
+    const seenPk = new Set<string>();
+    for (const pk of state.pickups) {
+      seenPk.add(pk.id);
+      let m = this.pickupMeshes.get(pk.id);
+      if (!m) {
+        m = buildPickupModel(pk.kind, this.mats);
+        m.position.set(pk.x, 0, pk.z);
+        this.scene.add(m);
+        this.pickupMeshes.set(pk.id, m);
+      }
+    }
+    for (const [id, m] of this.pickupMeshes) {
+      if (!seenPk.has(id)) {
+        this.scene.remove(m);
+        this.pickupMeshes.delete(id);
+      }
+    }
+
+    // Sync proximity mines
+    const seenMn = new Set<string>();
+    for (const mn of state.mines) {
+      seenMn.add(mn.id);
+      let m = this.mineMeshes.get(mn.id);
+      if (!m) {
+        m = buildMineModel(this.mats);
+        m.position.set(mn.x, 0, mn.z);
+        this.scene.add(m);
+        this.mineMeshes.set(mn.id, m);
+      }
+    }
+    for (const [id, m] of this.mineMeshes) {
+      if (!seenMn.has(id)) {
+        this.scene.remove(m);
+        this.mineMeshes.delete(id);
+      }
+    }
+
+    // Sync airstrike targeting flares
+    const seenAs = new Set<string>();
+    for (const as of state.airstrikes) {
+      seenAs.add(as.id);
+      let ring = this.airstrikeMarkers.get(as.id);
+      if (!ring) {
+        ring = new THREE.Mesh(
+          new THREE.RingGeometry(4.2, 5.0, 28),
+          new THREE.MeshBasicMaterial({ color: 0xff2b1f, transparent: true, opacity: 0.72, side: THREE.DoubleSide })
+        );
+        ring.rotation.x = -Math.PI / 2;
+        ring.position.set(as.x, 0.08, as.z);
+        this.scene.add(ring);
+        this.airstrikeMarkers.set(as.id, ring);
+      }
+    }
+    for (const [id, m] of this.airstrikeMarkers) {
+      if (!seenAs.has(id)) {
+        this.scene.remove(m);
+        this.airstrikeMarkers.delete(id);
+      }
+    }
+
+    // Sync projectiles (acid globs, grenades, launcher shells, plasma bolts)
     const seenPr = new Set<string>();
     for (const pr of state.projectiles) {
       seenPr.add(pr.id);
       let m = this.projectileMeshes.get(pr.id);
       if (!m) {
-        m = new THREE.Mesh(
-          new THREE.SphereGeometry(pr.kind === 'acid' ? 0.16 : 0.13, 8, 8),
+        const radius = pr.kind === 'acid' ? 0.16 : pr.kind === 'plasma' ? 0.18 : 0.13;
+        const mat =
           pr.kind === 'acid'
             ? new THREE.MeshBasicMaterial({ color: 0xa6ff2b })
-            : new THREE.MeshStandardMaterial({ color: 0x3b4a36, metalness: 0.4, roughness: 0.5 })
-        );
+            : pr.kind === 'plasma'
+              ? new THREE.MeshBasicMaterial({ color: 0x22d3ee })
+              : pr.kind === 'launcher'
+                ? new THREE.MeshStandardMaterial({ color: 0xd9a441, metalness: 0.55, roughness: 0.35 })
+                : new THREE.MeshStandardMaterial({ color: 0x3b4a36, metalness: 0.4, roughness: 0.5 });
+        m = new THREE.Mesh(new THREE.SphereGeometry(radius, 8, 8), mat);
         this.scene.add(m);
         this.projectileMeshes.set(pr.id, m);
       }
@@ -793,6 +978,14 @@ export class QuarantineEngine {
     this.teammateMeshes.clear();
     for (const m of this.turretMeshes.values()) this.scene.remove(m);
     this.turretMeshes.clear();
+    for (const r of this.robotMeshes.values()) this.scene.remove(r.model.group);
+    this.robotMeshes.clear();
+    for (const m of this.pickupMeshes.values()) this.scene.remove(m);
+    this.pickupMeshes.clear();
+    for (const m of this.mineMeshes.values()) this.scene.remove(m);
+    this.mineMeshes.clear();
+    for (const m of this.airstrikeMarkers.values()) this.scene.remove(m);
+    this.airstrikeMarkers.clear();
     for (const m of this.projectileMeshes.values()) this.scene.remove(m);
     this.projectileMeshes.clear();
   }
@@ -973,6 +1166,12 @@ export class QuarantineEngine {
     }
 
     if (e.code === 'KeyE' && (this.phase === 'playing' || this.phase === 'intermission')) {
+      for (const st of AMMO_STATIONS) {
+        if (Math.hypot(this.px - st.x, this.pz - st.z) <= AMMO_STATION_INTERACT_RADIUS) {
+          this.net.useAmmoStation(st.id);
+          return;
+        }
+      }
       const distCrate = Math.hypot(this.px - SHOP_CRATE_POS.x, this.pz - SHOP_CRATE_POS.z);
       if (distCrate <= SHOP_INTERACT_RADIUS) {
         this.setShopOpen(!this.shopOpen);
@@ -988,6 +1187,17 @@ export class QuarantineEngine {
       this.tryReload();
     } else if (e.code === 'KeyF' && (this.phase === 'playing' || this.phase === 'intermission')) {
       this.tryThrowGrenade();
+    } else if (e.code === 'KeyG' && (this.phase === 'playing' || this.phase === 'intermission')) {
+      const me = this.roomState?.players.find((p) => p.id === this.playerId);
+      if (me && !me.downed && me.mines > 0) {
+        this.net.sendMine();
+        this.audio.playMinePlace();
+      }
+    } else if (e.code === 'KeyH' && (this.phase === 'playing' || this.phase === 'intermission')) {
+      const me = this.roomState?.players.find((p) => p.id === this.playerId);
+      if (me && !me.downed && me.airstrikes > 0) {
+        this.net.sendAirstrike();
+      }
     } else if (e.code === 'Space' && this.onGround && (this.phase === 'playing' || this.phase === 'intermission')) {
       e.preventDefault();
       this.vy = JUMP_VELOCITY;
@@ -1101,8 +1311,43 @@ export class QuarantineEngine {
   private updateWorldAmbience(dt: number): void {
     this.titleTime += dt;
     this.world.searchlightGroup.rotation.y += dt * 0.42;
+    this.world.radarDish.rotation.y += dt * 0.65;
     this.world.shopHolo.rotation.y += dt * 1.4;
     this.world.shopHolo.position.y = 1.92 + Math.sin(this.titleTime * 2.4) * 0.14;
+
+    // Spin floating pickups & pulse mine/airstrike indicators
+    for (const pm of this.pickupMeshes.values()) {
+      const spin = pm.getObjectByName('pickupSpin');
+      if (spin) {
+        spin.rotation.y += dt * 2.4;
+        spin.position.y = 0.42 + Math.sin(this.titleTime * 3.5) * 0.08;
+      }
+    }
+    for (const mm of this.mineMeshes.values()) {
+      const led = mm.getObjectByName('mineLed');
+      if (led) led.visible = Math.sin(this.titleTime * 9) > -0.2;
+    }
+    for (const am of this.airstrikeMarkers.values()) {
+      const s = 0.88 + Math.sin(this.titleTime * 10) * 0.12;
+      am.scale.set(s, s, 1);
+    }
+
+    // Periodic eerie zombie groan audio from closest living zombie
+    if (this.phase === 'playing' && this.zombieMeshes.size > 0) {
+      this.groanCooldown -= dt;
+      if (this.groanCooldown <= 0) {
+        let minD = 999;
+        for (const e of this.zombieMeshes.values()) {
+          if (e.snap.state === 'dead') continue;
+          const d = Math.hypot(e.model.group.position.x - this.px, e.model.group.position.z - this.pz);
+          if (d < minD) minD = d;
+        }
+        if (minD < 26) {
+          this.audio.playZombieGroan(minD);
+        }
+        this.groanCooldown = 3.2 + Math.random() * 4.5;
+      }
+    }
 
     // Gentle drift of ash/embers
     const attr = this.ashPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
@@ -1253,6 +1498,35 @@ export class QuarantineEngine {
         entry.model.rightLeg.rotation.x *= 0.85;
       }
       entry.model.bodyGroup.rotation.x = entry.snap.downed ? -1.35 : 0;
+    }
+
+    // Animate autonomous helper robots (hover bob, rotor spin, mech stride)
+    for (const entry of this.robotMeshes.values()) {
+      entry.phase += dt * 4.5;
+      const r = entry.snap;
+      const px = entry.model.group.position.x;
+      const pz = entry.model.group.position.z;
+      entry.model.group.position.x = THREE.MathUtils.lerp(px, entry.targetX, smooth);
+      entry.model.group.position.z = THREE.MathUtils.lerp(pz, entry.targetZ, smooth);
+      const bob = r.kind === 'drone' || r.kind === 'medic' ? Math.sin(entry.phase) * 0.1 : 0;
+      entry.model.group.position.y = THREE.MathUtils.lerp(entry.model.group.position.y, entry.targetY + bob, smooth);
+      let dyaw = entry.targetYaw - entry.model.group.rotation.y;
+      while (dyaw > Math.PI) dyaw -= Math.PI * 2;
+      while (dyaw < -Math.PI) dyaw += Math.PI * 2;
+      entry.model.group.rotation.y += dyaw * smooth;
+      for (const blade of entry.model.rotors) {
+        blade.rotation.y += dt * 28;
+      }
+      if (r.kind === 'mech' && entry.model.leftLeg && entry.model.rightLeg) {
+        const moved = Math.hypot(entry.model.group.position.x - px, entry.model.group.position.z - pz);
+        if (moved > 0.005) {
+          entry.model.leftLeg.rotation.x = Math.sin(entry.phase * 1.4) * 0.45;
+          entry.model.rightLeg.rotation.x = -Math.sin(entry.phase * 1.4) * 0.45;
+        } else {
+          entry.model.leftLeg.rotation.x *= 0.85;
+          entry.model.rightLeg.rotation.x *= 0.85;
+        }
+      }
     }
   }
 
@@ -1444,6 +1718,14 @@ export class QuarantineEngine {
     const moving = this.keys.has('KeyW') || this.keys.has('KeyA') || this.keys.has('KeyS') || this.keys.has('KeyD');
     const spreadPx = Math.round(((this.ads ? w.adsSpread : w.spread) + (moving ? w.moveSpread : 0)) * 420 + this.recoilKickPitch * 120);
 
+    let nearAmmoStation = null;
+    for (const st of AMMO_STATIONS) {
+      if (Math.hypot(this.px - st.x, this.pz - st.z) <= AMMO_STATION_INTERACT_RADIUS) {
+        nearAmmoStation = st;
+        break;
+      }
+    }
+
     const snap: HudSnapshot = {
       phase: this.paused ? 'paused' : this.phase,
       roomCode: rs?.code ?? '',
@@ -1452,6 +1734,8 @@ export class QuarantineEngine {
       pingMs: this.pingMs,
       playerId: this.playerId,
       wave: rs?.wave ?? 1,
+      eraLevel: rs?.eraLevel ?? 1,
+      bossActive: Boolean(rs?.bossActive),
       zombiesLeft: (rs?.zombiesRemainingToSpawn ?? 0) + (rs?.zombiesAlive ?? 0),
       intermissionTimer: rs?.intermissionTimer ?? 0,
       teamCash: rs?.teamCash ?? 0,
@@ -1470,9 +1754,20 @@ export class QuarantineEngine {
       ads: this.ads,
       spreadPx: Math.max(4, Math.min(48, spreadPx)),
       grenades: me?.grenades ?? 0,
-      upgrades: rs?.upgrades ?? { damageLevel: 0, reloadLevel: 0, maxHpLevel: 0, regenLevel: 0 },
+      mines: me?.mines ?? 0,
+      airstrikes: me?.airstrikes ?? 0,
+      upgrades: rs?.upgrades ?? {
+        damageLevel: 0,
+        reloadLevel: 0,
+        maxHpLevel: 0,
+        regenLevel: 0,
+        shockBarrierLevel: 0,
+        robotPowerLevel: 0,
+      },
       turretCount: rs?.turrets.length ?? 0,
       maxTurrets: MAX_TURRETS,
+      robots: rs?.robots ?? [],
+      pickups: rs?.pickups ?? [],
       players: rs?.players ?? [],
       purchaseLog: rs?.purchaseLog ?? [],
       killFeed: rs?.killFeed ?? [],
@@ -1482,6 +1777,7 @@ export class QuarantineEngine {
       bestWave: Math.max(this.bestWaveLocal, rs?.bestWave ?? 1),
       elapsedSeconds: rs?.elapsedSeconds ?? 0,
       nearShopCrate: distCrate <= SHOP_INTERACT_RADIUS,
+      nearAmmoStation,
       nearDownedMate,
       reviveProgress: me?.reviveProgress ?? 0,
       downed: Boolean(me?.downed),

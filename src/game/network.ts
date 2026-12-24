@@ -1,7 +1,10 @@
 import {
+  BeamEvent,
+  EraLevel,
   ExplosionEvent,
   HitResultEvent,
   LanInfo,
+  PickupEvent,
   RoomStateSnapshot,
   RoomSummary,
   WeaponId,
@@ -11,14 +14,31 @@ export interface NetworkCallbacks {
   onWelcome?: (playerId: string, lan: LanInfo, rooms: RoomSummary[]) => void;
   onRoomsList?: (rooms: RoomSummary[]) => void;
   onRoomJoined?: (state: RoomStateSnapshot, solo: boolean) => void;
-  onRoomState?: (state: RoomStateSnapshot, hits?: HitResultEvent[], explosions?: ExplosionEvent[]) => void;
+  onRoomState?: (
+    state: RoomStateSnapshot,
+    hits?: HitResultEvent[],
+    explosions?: ExplosionEvent[],
+    beams?: BeamEvent[],
+    pickups?: PickupEvent[]
+  ) => void;
   onWaveStart?: (wave: number, total: number) => void;
   onWaveClear?: (wave: number, bonus: number) => void;
+  onWaveBoss?: (wave: number) => void;
+  onEraUpgraded?: (eraLevel: EraLevel, name: string, buyerName: string) => void;
+  onAirstrikeCalled?: (x: number, z: number, by: string) => void;
   onGameOver?: (wave: number, bestWave: number) => void;
   onPlayerHurt?: (playerId: string, damage: number, fromX: number, fromZ: number) => void;
   onShopBought?: (buyerName: string, itemName: string, price: number, teamCash: number) => void;
-  onShopResult?: (result: { ok: boolean; itemId: string; reason?: string; itemName?: string; cost?: number; weaponId?: WeaponId }) => void;
-  onAmmoRefill?: (scope: 'full' | 'reset') => void;
+  onShopResult?: (result: {
+    ok: boolean;
+    itemId: string;
+    reason?: string;
+    itemName?: string;
+    cost?: number;
+    weaponId?: WeaponId;
+    eraLevel?: EraLevel;
+  }) => void;
+  onAmmoRefill?: (scope: 'full' | 'single' | 'bonus' | 'reset') => void;
   onError?: (message: string) => void;
   onConnectionChange?: (connected: boolean) => void;
   onPing?: (ms: number) => void;
@@ -78,13 +98,22 @@ export class GameNetworkClient {
               this.callbacks.onRoomJoined?.(msg.state, Boolean(msg.solo));
               break;
             case 'room:state':
-              this.callbacks.onRoomState?.(msg.state, msg.hits, msg.explosions);
+              this.callbacks.onRoomState?.(msg.state, msg.hits, msg.explosions, msg.beams, msg.pickups);
               break;
             case 'wave:start':
               this.callbacks.onWaveStart?.(msg.wave, msg.total);
               break;
             case 'wave:clear':
               this.callbacks.onWaveClear?.(msg.wave, msg.bonus);
+              break;
+            case 'wave:boss':
+              this.callbacks.onWaveBoss?.(msg.wave);
+              break;
+            case 'era:upgraded':
+              this.callbacks.onEraUpgraded?.(msg.eraLevel, msg.name, msg.buyerName);
+              break;
+            case 'airstrike:called':
+              this.callbacks.onAirstrikeCalled?.(msg.x, msg.z, msg.by);
               break;
             case 'game:over':
               this.callbacks.onGameOver?.(msg.wave, msg.bestWave);
@@ -122,9 +151,7 @@ export class GameNetworkClient {
         }
       };
 
-      ws.onerror = () => {
-        // onclose handles reconnect
-      };
+      ws.onerror = () => {};
     } catch {
       this.connected = false;
     }
@@ -179,6 +206,18 @@ export class GameNetworkClient {
 
   public sendGrenade(dx: number, dy: number, dz: number): void {
     this.send({ type: 'player:grenade', dx, dy, dz });
+  }
+
+  public sendMine(): void {
+    this.send({ type: 'player:mine' });
+  }
+
+  public sendAirstrike(): void {
+    this.send({ type: 'player:airstrike' });
+  }
+
+  public useAmmoStation(stationId: string): void {
+    this.send({ type: 'ammo:station', stationId });
   }
 
   public buyItem(itemId: string): void {

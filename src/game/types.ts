@@ -1,18 +1,49 @@
-export type WeaponId = 'm9' | 'mp5' | 'm4a1' | 'benelli' | 'awp' | 'mg4';
+export type WeaponId =
+  | 'm9'
+  | 'mp5'
+  | 'benelli'
+  | 'm4a1'
+  | 'ak47'
+  | 'awp'
+  | 'vector'
+  | 'mg4'
+  | 'mgl'
+  | 'plasma'
+  | 'railgun';
 
-export type ZombieKind = 'walker' | 'runner' | 'spitter' | 'brute';
+export type WeaponProjectileType = 'hitscan' | 'launcher' | 'plasma' | 'rail';
+
+export type EraLevel = 1 | 2 | 3 | 4;
+
+export type ZombieKind = 'walker' | 'runner' | 'spitter' | 'brute' | 'boss';
+
+export type RobotKind = 'drone' | 'mech' | 'medic' | 'collector';
+
+export type PickupKind = 'ammo' | 'cash' | 'medkit';
 
 export type GamePhase = 'title' | 'lobby' | 'playing' | 'intermission' | 'paused' | 'gameover';
 
-export type ShopCategory = 'weapons' | 'gear' | 'team';
+export type ShopCategory = 'weapons' | 'gear' | 'robots' | 'team';
+
+export interface EraSpec {
+  level: EraLevel;
+  name: string;
+  shortLabel: string;
+  color: string;
+  upgradeCost: number;
+  summary: string;
+}
 
 export interface WeaponSpec {
   id: WeaponId;
   name: string;
   role: string;
+  requiredEra: EraLevel;
+  projectileType: WeaponProjectileType;
   price: number;
   damage: number;
   headshotMult: number;
+  splashRadius?: number;
   fireRate: number; // shots per second
   magSize: number;
   reserveStart: number;
@@ -32,15 +63,41 @@ export interface WeaponSpec {
   penetration: number;
 }
 
+export interface RobotSpec {
+  kind: RobotKind;
+  name: string;
+  description: string;
+  requiredEra: EraLevel;
+  price: number;
+  maxCount: number;
+  maxHp: number;
+  speed: number;
+  range: number;
+  damage: number;
+  fireRate: number;
+  color: string;
+}
+
 export interface ShopItemSpec {
   id: string;
   category: ShopCategory;
   name: string;
   description: string;
   price: number;
+  requiredEra: EraLevel;
   pricePerLevel?: number;
   maxLevel?: number;
   weaponId?: WeaponId;
+  robotKind?: RobotKind;
+  isEraUpgrade?: boolean;
+}
+
+export interface AmmoStationSpec {
+  id: string;
+  label: string;
+  x: number;
+  z: number;
+  cost: number;
 }
 
 export interface ObstacleBox {
@@ -50,9 +107,9 @@ export interface ObstacleBox {
   w: number; // X width
   d: number; // Z depth
   h: number; // height
-  kind: 'container' | 'concrete' | 'sandbag' | 'truck' | 'tower' | 'crate' | 'pillar' | 'fence';
+  kind: 'container' | 'concrete' | 'sandbag' | 'truck' | 'tower' | 'crate' | 'pillar' | 'fence' | 'bunker' | 'radar' | 'barracks' | 'station';
   color?: string;
-  rotation?: number; // 0 or PI/2 supported in axis-aligned box by swapping w/d
+  rotation?: number;
   blocksBullets: boolean;
 }
 
@@ -76,11 +133,55 @@ export interface TurretState {
   targetId: string | null;
 }
 
+export interface RobotState {
+  id: string;
+  kind: RobotKind;
+  ownerId: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  hp: number;
+  maxHp: number;
+  cooldown: number;
+  targetId: string | null;
+  actionBeamTarget?: { x: number; y: number; z: number } | null;
+}
+
+export interface PickupState {
+  id: string;
+  kind: PickupKind;
+  x: number;
+  z: number;
+  value: number;
+  ttl: number;
+}
+
+export interface MineState {
+  id: string;
+  ownerId: string;
+  x: number;
+  z: number;
+  armed: boolean;
+  ttl: number;
+}
+
+export interface AirstrikeState {
+  id: string;
+  x: number;
+  z: number;
+  timer: number;
+  salvosLeft: number;
+  nextSalvoIn: number;
+}
+
 export interface TeamUpgrades {
-  damageLevel: number; // +15% per level
+  damageLevel: number; // +18% per level
   reloadLevel: number; // -12% reload per level
-  maxHpLevel: number; // +20 max HP per level
+  maxHpLevel: number; // +25 max HP per level
   regenLevel: number; // passive team hp regen
+  shockBarrierLevel: number; // bunker & perimeter shock slowing/damaging fence
+  robotPowerLevel: number; // +25% robot effectiveness
 }
 
 export interface ZombieSnapshot {
@@ -110,7 +211,7 @@ export interface ProjectileSnapshot {
   vx: number;
   vy: number;
   vz: number;
-  kind: 'acid' | 'grenade';
+  kind: 'acid' | 'grenade' | 'launcher' | 'plasma';
   ownerId: string;
   ttl: number;
 }
@@ -139,6 +240,8 @@ export interface PlayerSnapshot {
   shotsFired: number;
   shotsHit: number;
   grenades: number;
+  mines: number;
+  airstrikes: number;
   ready: boolean;
   isHost: boolean;
   lastShotAt: number;
@@ -169,6 +272,7 @@ export interface RoomSummary {
   playerCount: number;
   maxPlayers: number;
   wave: number;
+  eraLevel: EraLevel;
   phase: 'lobby' | 'playing' | 'intermission' | 'gameover';
 }
 
@@ -182,6 +286,8 @@ export interface RoomStateSnapshot {
   code: string;
   phase: 'lobby' | 'playing' | 'intermission' | 'gameover';
   wave: number;
+  eraLevel: EraLevel;
+  bossActive: boolean;
   zombiesRemainingToSpawn: number;
   zombiesAlive: number;
   intermissionTimer: number;
@@ -191,6 +297,10 @@ export interface RoomStateSnapshot {
   players: PlayerSnapshot[];
   zombies: ZombieSnapshot[];
   turrets: TurretState[];
+  robots: RobotState[];
+  pickups: PickupState[];
+  mines: MineState[];
+  airstrikes: AirstrikeState[];
   barrels: BarrelState[];
   projectiles: ProjectileSnapshot[];
   purchaseLog: PurchaseLogEntry[];
@@ -212,6 +322,7 @@ export interface HitResultEvent {
   killed: boolean;
   cashAwarded: number;
   isTurret?: boolean;
+  isRobot?: boolean;
 }
 
 export interface ExplosionEvent {
@@ -219,7 +330,27 @@ export interface ExplosionEvent {
   y: number;
   z: number;
   radius: number;
-  kind: 'grenade' | 'barrel' | 'acid';
+  kind: 'grenade' | 'barrel' | 'acid' | 'launcher' | 'mine' | 'airstrike' | 'plasma';
+}
+
+export interface BeamEvent {
+  x1: number;
+  y1: number;
+  z1: number;
+  x2: number;
+  y2: number;
+  z2: number;
+  color: number;
+  kind: 'rail' | 'drone' | 'medic' | 'shock' | 'mech';
+}
+
+export interface PickupEvent {
+  playerId: string;
+  kind: PickupKind;
+  value: number;
+  x: number;
+  z: number;
+  byRobot?: boolean;
 }
 
 export interface HudSnapshot {
@@ -230,6 +361,8 @@ export interface HudSnapshot {
   pingMs: number;
   playerId: string;
   wave: number;
+  eraLevel: EraLevel;
+  bossActive: boolean;
   zombiesLeft: number;
   intermissionTimer: number;
   teamCash: number;
@@ -248,9 +381,13 @@ export interface HudSnapshot {
   ads: boolean;
   spreadPx: number;
   grenades: number;
+  mines: number;
+  airstrikes: number;
   upgrades: TeamUpgrades;
   turretCount: number;
   maxTurrets: number;
+  robots: RobotState[];
+  pickups: PickupState[];
   players: PlayerSnapshot[];
   purchaseLog: PurchaseLogEntry[];
   killFeed: KillFeedEntry[];
@@ -260,6 +397,7 @@ export interface HudSnapshot {
   bestWave: number;
   elapsedSeconds: number;
   nearShopCrate: boolean;
+  nearAmmoStation: AmmoStationSpec | null;
   nearDownedMate: string | null;
   reviveProgress: number;
   downed: boolean;

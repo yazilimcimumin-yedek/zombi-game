@@ -1,4 +1,4 @@
-import { WeaponId } from '../types';
+import { PickupKind, RobotKind, WeaponId } from '../types';
 
 /**
  * 100% procedural Web Audio API sound engine. Zero external .mp3 dependencies.
@@ -9,6 +9,9 @@ export class ProceduralAudio {
   public muted = false;
   private ambientGain: GainNode | null = null;
   private masterGain: GainNode | null = null;
+  private pulseTimer: number | null = null;
+  private waveActive = false;
+  private pulseStep = 0;
 
   public unlock(): void {
     if (this.ctx) {
@@ -64,6 +67,45 @@ export class ProceduralAudio {
     filter.connect(this.ambientGain);
     this.ambientGain.connect(this.masterGain);
     src.start();
+    this.startTensionPulse();
+  }
+
+  public setWaveActive(active: boolean): void {
+    this.waveActive = active;
+  }
+
+  private startTensionPulse(): void {
+    if (this.pulseTimer !== null) return;
+    const scale = [55, 55, 65.4, 55, 51.9, 55, 61.7, 49];
+    const step = () => {
+      if (!this.ctx || this.ctx.state !== 'running') {
+        this.pulseTimer = window.setTimeout(step, 800);
+        return;
+      }
+      if (!this.muted && this.masterGain) {
+        const now = this.ctx.currentTime;
+        const freq = scale[this.pulseStep % scale.length];
+        this.pulseStep++;
+        const o = this.ctx.createOscillator();
+        const f = this.ctx.createBiquadFilter();
+        const g = this.ctx.createGain();
+        o.type = 'sawtooth';
+        o.frequency.setValueAtTime(freq, now);
+        f.type = 'lowpass';
+        f.frequency.setValueAtTime(this.waveActive ? 220 : 120, now);
+        const peak = this.waveActive ? 0.048 : 0.022;
+        g.gain.setValueAtTime(0.001, now);
+        g.gain.linearRampToValueAtTime(peak, now + 0.05);
+        g.gain.exponentialRampToValueAtTime(0.001, now + (this.waveActive ? 0.42 : 0.65));
+        o.connect(f);
+        f.connect(g);
+        g.connect(this.masterGain);
+        o.start(now);
+        o.stop(now + 0.7);
+      }
+      this.pulseTimer = window.setTimeout(step, this.waveActive ? 480 : 920);
+    };
+    this.pulseTimer = window.setTimeout(step, 600);
   }
 
   public playShoot(weaponId: WeaponId): void {
@@ -92,12 +134,46 @@ export class ProceduralAudio {
       dur = 0.11; bodyFreq = 165; vol = 0.25; filterFreq = 2100;
     } else if (weaponId === 'm4a1') {
       dur = 0.18; bodyFreq = 135; vol = 0.36; filterFreq = 2200;
+    } else if (weaponId === 'ak47') {
+      dur = 0.22; bodyFreq = 112; vol = 0.44; filterFreq = 1700;
+    } else if (weaponId === 'vector') {
+      dur = 0.09; bodyFreq = 210; vol = 0.24; filterFreq = 2800;
     } else if (weaponId === 'benelli') {
       dur = 0.36; bodyFreq = 92; vol = 0.56; filterFreq = 1150;
     } else if (weaponId === 'awp') {
       dur = 0.55; bodyFreq = 78; vol = 0.62; filterFreq = 1450;
     } else if (weaponId === 'mg4') {
       dur = 0.2; bodyFreq = 115; vol = 0.38; filterFreq = 1650;
+    } else if (weaponId === 'mgl') {
+      dur = 0.32; bodyFreq = 72; vol = 0.52; filterFreq = 860;
+    } else if (weaponId === 'plasma') {
+      // Sci-fi plasma pulse chirp
+      const pOsc = this.ctx.createOscillator();
+      const pG = this.ctx.createGain();
+      pOsc.type = 'sawtooth';
+      pOsc.frequency.setValueAtTime(920 * pitchJitter, now);
+      pOsc.frequency.exponentialRampToValueAtTime(140, now + 0.16);
+      pG.gain.setValueAtTime(0.28, now);
+      pG.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+      pOsc.connect(pG);
+      pG.connect(this.masterGain);
+      pOsc.start(now);
+      pOsc.stop(now + 0.19);
+      return;
+    } else if (weaponId === 'railgun') {
+      // Electromagnetic hyper-rail snap + deep charge boom
+      const rOsc = this.ctx.createOscillator();
+      const rG = this.ctx.createGain();
+      rOsc.type = 'square';
+      rOsc.frequency.setValueAtTime(1850, now);
+      rOsc.frequency.exponentialRampToValueAtTime(52, now + 0.42);
+      rG.gain.setValueAtTime(0.32, now);
+      rG.gain.exponentialRampToValueAtTime(0.001, now + 0.46);
+      rOsc.connect(rG);
+      rG.connect(this.masterGain);
+      rOsc.start(now);
+      rOsc.stop(now + 0.48);
+      dur = 0.42; bodyFreq = 64; vol = 0.55; filterFreq = 3200;
     }
 
     filter.type = 'lowpass';
@@ -279,7 +355,143 @@ export class ProceduralAudio {
     }
   }
 
+  public playZombieGroan(distance: number): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    const vol = Math.max(0.02, Math.min(0.18, 0.22 / Math.max(2, distance * 0.45)));
+    const now = this.ctx.currentTime;
+    const o = this.ctx.createOscillator();
+    const f = this.ctx.createBiquadFilter();
+    const g = this.ctx.createGain();
+    o.type = 'sawtooth';
+    const base = 78 + Math.random() * 28;
+    o.frequency.setValueAtTime(base, now);
+    o.frequency.exponentialRampToValueAtTime(base * 0.62, now + 0.58);
+    f.type = 'bandpass';
+    f.frequency.setValueAtTime(340, now);
+    f.Q.value = 3.2;
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(vol, now + 0.12);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.62);
+    o.connect(f);
+    f.connect(g);
+    g.connect(this.masterGain);
+    o.start(now);
+    o.stop(now + 0.65);
+  }
+
+  public playBossSiren(): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    for (let i = 0; i < 2; i++) {
+      const o = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      o.type = 'sawtooth';
+      const t = now + i * 0.65;
+      o.frequency.setValueAtTime(190, t);
+      o.frequency.linearRampToValueAtTime(420, t + 0.3);
+      o.frequency.linearRampToValueAtTime(160, t + 0.6);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.18, t + 0.1);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.62);
+      o.connect(g);
+      g.connect(this.masterGain);
+      o.start(t);
+      o.stop(t + 0.64);
+    }
+  }
+
+  public playEraUpgrade(): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    [392, 493.8, 587.3, 784].forEach((freq, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const o = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      o.type = 'triangle';
+      const t = now + idx * 0.1;
+      o.frequency.setValueAtTime(freq, t);
+      g.gain.setValueAtTime(0.16, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.55);
+      o.connect(g);
+      g.connect(this.masterGain);
+      o.start(t);
+      o.stop(t + 0.58);
+    });
+  }
+
+  public playPickup(kind: PickupKind): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const freqs = kind === 'cash' ? [880, 1175] : kind === 'medkit' ? [523, 784] : [440, 660];
+    freqs.forEach((f, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const o = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(f, now + idx * 0.06);
+      g.gain.setValueAtTime(0.11, now + idx * 0.06);
+      g.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.06 + 0.16);
+      o.connect(g);
+      g.connect(this.masterGain);
+      o.start(now + idx * 0.06);
+      o.stop(now + idx * 0.06 + 0.18);
+    });
+  }
+
+  public playRobotShot(kind: RobotKind): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type = kind === 'mech' ? 'square' : 'sine';
+    o.frequency.setValueAtTime(kind === 'mech' ? 280 : 1200, now);
+    o.frequency.exponentialRampToValueAtTime(kind === 'mech' ? 68 : 340, now + (kind === 'mech' ? 0.14 : 0.08));
+    g.gain.setValueAtTime(kind === 'mech' ? 0.12 : 0.06, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + (kind === 'mech' ? 0.16 : 0.09));
+    o.connect(g);
+    g.connect(this.masterGain);
+    o.start(now);
+    o.stop(now + 0.18);
+  }
+
+  public playMinePlace(): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type = 'triangle';
+    o.frequency.setValueAtTime(640, now);
+    o.frequency.exponentialRampToValueAtTime(980, now + 0.07);
+    g.gain.setValueAtTime(0.12, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+    o.connect(g);
+    g.connect(this.masterGain);
+    o.start(now);
+    o.stop(now + 0.13);
+  }
+
+  public playAirstrikeIncoming(): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(980, now);
+    o.frequency.exponentialRampToValueAtTime(140, now + 1.1);
+    g.gain.setValueAtTime(0.01, now);
+    g.gain.linearRampToValueAtTime(0.22, now + 0.85);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 1.15);
+    o.connect(g);
+    g.connect(this.masterGain);
+    o.start(now);
+    o.stop(now + 1.18);
+  }
+
   public dispose(): void {
+    if (this.pulseTimer !== null) {
+      window.clearTimeout(this.pulseTimer);
+      this.pulseTimer = null;
+    }
     if (this.ctx) {
       this.ctx.close().catch(() => {});
       this.ctx = null;

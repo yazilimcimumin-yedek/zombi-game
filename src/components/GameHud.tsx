@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { Pause, ShoppingCart, Volume2, VolumeX } from 'lucide-react';
-import { ARENA_HALF_SIZE, ARENA_OBSTACLES, SHOP_CRATE_POS, WEAPONS } from '../game/config';
+import { AMMO_STATIONS, ARENA_HALF_SIZE, ARENA_OBSTACLES, ERAS, SHOP_CRATE_POS, WEAPONS } from '../game/config';
 import { HudSnapshot } from '../game/types';
 import { WeaponSvg } from './WeaponSvg';
 
@@ -47,11 +47,33 @@ function Minimap({ hud }: { hud: HudSnapshot }) {
       ctx.fillRect(rx, rz, Math.max(2, o.w * scale), Math.max(2, o.d * scale));
     }
 
-    // Armory crate beacon
+    // Armory crate beacon (colored by Era!)
     const sx = half + SHOP_CRATE_POS.x * scale;
     const szPos = half + SHOP_CRATE_POS.z * scale;
-    ctx.fillStyle = '#f59e0b';
+    ctx.fillStyle = ERAS[hud.eraLevel].color;
     ctx.fillRect(sx - 3, szPos - 3, 6, 6);
+
+    // Ammo stations (green squares)
+    ctx.fillStyle = '#22c55e';
+    for (const st of AMMO_STATIONS) {
+      const ax = half + st.x * scale;
+      const az = half + st.z * scale;
+      ctx.fillRect(ax - 2.5, az - 2.5, 5, 5);
+    }
+
+    // Ground pickups (tiny dots)
+    for (const pk of hud.pickups) {
+      ctx.fillStyle = pk.kind === 'ammo' ? '#4ade80' : pk.kind === 'cash' ? '#fbbf24' : '#ef4444';
+      ctx.fillRect(half + pk.x * scale - 1.2, half + pk.z * scale - 1.2, 2.4, 2.4);
+    }
+
+    // Autonomous robots (cyan triangles/diamonds)
+    for (const r of hud.robots) {
+      ctx.fillStyle = r.kind === 'medic' ? '#22c55e' : r.kind === 'collector' ? '#f59e0b' : '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(half + r.x * scale, half + r.z * scale, r.kind === 'mech' ? 2.8 : 2.0, 0, Math.PI * 2);
+      ctx.fill();
+    }
 
     // Players
     for (const p of hud.players) {
@@ -76,7 +98,7 @@ function Minimap({ hud }: { hud: HudSnapshot }) {
     ctx.strokeStyle = 'rgba(245, 158, 11, 0.35)';
     ctx.lineWidth = 2;
     ctx.strokeRect(1, 1, sz - 2, sz - 2);
-  }, [hud.players, hud.playerId]);
+  }, [hud.players, hud.playerId, hud.pickups, hud.robots, hud.eraLevel]);
 
   return (
     <div className="relative">
@@ -197,7 +219,26 @@ export function GameHud({ hud, onOpenShop, onTogglePause, onToggleMute, onSkipIn
               ${hud.teamCash}
             </span>
           </div>
+
+          <div
+            className="tactical-panel tactical-cut-sm px-3 py-2 flex items-center gap-1.5 border"
+            style={{ borderColor: `${ERAS[hud.eraLevel].color}80` }}
+          >
+            <span className="w-2 h-2 rounded-full" style={{ backgroundColor: ERAS[hud.eraLevel].color }} />
+            <span
+              className="text-xs font-extrabold tracking-widest uppercase whitespace-nowrap"
+              style={{ color: ERAS[hud.eraLevel].color, fontFamily: 'var(--font-display)' }}
+            >
+              {ERAS[hud.eraLevel].shortLabel}
+            </span>
+          </div>
         </div>
+
+        {hud.robots.length > 0 && (
+          <div className="text-[10px] font-mono text-sky-300 bg-[#0d1117]/82 px-2.5 py-1 border border-sky-400/25 w-fit">
+            AKTİF ROBOT: <strong className="text-white">{hud.robots.length}</strong>
+          </div>
+        )}
 
         {/* Squad members compact list */}
         <div className="flex flex-col gap-1 max-w-[230px]">
@@ -289,6 +330,15 @@ export function GameHud({ hud, onOpenShop, onTogglePause, onToggleMute, onSkipIn
         )}
       </div>
 
+      {/* Boss Alert Bar */}
+      {hud.bossActive && (
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 px-5 py-1.5 bg-red-950/92 border border-red-500/80">
+          <div className="text-xs font-extrabold tracking-widest uppercase text-red-200 whitespace-nowrap" style={{ fontFamily: 'var(--font-display)' }}>
+            KIZIL ALFA BOSS AKTİF
+          </div>
+        </div>
+      )}
+
       {/* Wave Banner / Intermission Countdown */}
       {hud.lastBanner && (
         <div className="fixed top-20 left-1/2 -translate-x-1/2 px-6 py-2 bg-[#0d1117]/92 border-y border-amber-400/60">
@@ -317,7 +367,12 @@ export function GameHud({ hud, onOpenShop, onTogglePause, onToggleMute, onSkipIn
       )}
 
       {/* Contextual Interact Prompts */}
-      {hud.nearShopCrate && !hud.shopOpen && (
+      {hud.nearAmmoStation && !hud.shopOpen && (
+        <div className="fixed bottom-28 left-1/2 -translate-x-1/2 px-4 py-1.5 bg-[#0c1d13]/92 border border-emerald-400/70 text-xs font-mono text-emerald-200">
+          {hud.nearAmmoStation.label} — Tüm Cephaneyi Doldur <strong className="text-white">[E]</strong> (${hud.nearAmmoStation.cost})
+        </div>
+      )}
+      {!hud.nearAmmoStation && hud.nearShopCrate && !hud.shopOpen && (
         <div className="fixed bottom-28 left-1/2 -translate-x-1/2 px-4 py-1.5 bg-[#0d1117]/90 border border-amber-400/60 text-xs font-mono text-amber-300">
           Ortak Cephaneliği Açmak İçin <strong className="text-white">[E]</strong> veya <strong className="text-white">[B]</strong>
         </div>
@@ -384,9 +439,11 @@ export function GameHud({ hud, onOpenShop, onTogglePause, onToggleMute, onSkipIn
         <div className="h-1.5 bg-white/10 overflow-hidden">
           <div className="h-full bg-sky-400 transition-all duration-150" style={{ width: `${armorPct}%` }} />
         </div>
-        {/* Stamina bar */}
-        <div className="flex items-center justify-between text-[10px] font-mono text-stone-400 pt-0.5">
+        {/* Gadgets & Defenses */}
+        <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10px] font-mono text-stone-400 pt-0.5">
           <span>BOMBA [F]: <strong className="text-amber-300">{hud.grenades}</strong></span>
+          <span>MAYIN [G]: <strong className="text-rose-300">{hud.mines}</strong></span>
+          <span>HAVA [H]: <strong className="text-sky-300">{hud.airstrikes}</strong></span>
           <span>TARET: <strong className="text-stone-200">{hud.turretCount}/{hud.maxTurrets}</strong></span>
         </div>
       </div>
