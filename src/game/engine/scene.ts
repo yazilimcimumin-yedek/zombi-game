@@ -430,10 +430,12 @@ export class QuarantineEngine {
       onConnectionChange: () => this.emitHud(),
       onRoomJoined: (state, solo) => {
         this.solo = solo;
+        if (this.net.playerId) this.playerId = this.net.playerId;
         this.roomState = state;
         this.resetLocalAmmo();
-        const me = state.players.find((p) => p.id === this.playerId);
+        const me = state.players.find((p) => p.id === this.playerId) ?? (solo ? state.players[0] : undefined);
         if (me) {
+          this.playerId = me.id;
           this.px = me.x;
           this.py = me.y;
           this.pz = me.z;

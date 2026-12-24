@@ -48,8 +48,8 @@ export function TitleScreen({
       {/* Top subtle connection readout */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-3 text-xs font-mono text-stone-300/90 tracking-wider">
-          <Wifi className={`w-3.5 h-3.5 ${connected ? 'text-amber-400' : 'text-red-400'}`} />
-          <span>{connected ? 'LAN SUNUCUSU HAZIR' : 'BAĞLANILIYOR...'}</span>
+          <Wifi className={`w-3.5 h-3.5 ${connected ? 'text-amber-400' : 'text-emerald-400'}`} />
+          <span>{connected ? 'LAN SUNUCUSU HAZIR' : 'TEK KİŞİLİK HAZIR · LAN ARANIYOR'}</span>
           <span className="text-stone-500">·</span>
           <span>1–4 OYUNCU</span>
         </div>
